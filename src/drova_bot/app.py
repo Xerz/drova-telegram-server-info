@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from drova_bot.application.services import BotService, DefaultDrovaClientFactory
 from drova_bot.config import Settings
+from drova_bot.feedback_notifications.channels import TelegramChannelGateway
 from drova_bot.feedback_notifications.service import FeedbackService
 from drova_bot.feedback_notifications.storage import FeedbackStore
 from drova_bot.feedback_notifications.worker import FeedbackWorker, TelegramFeedbackSender
@@ -32,6 +33,7 @@ from drova_bot.storage import (
 )
 from drova_bot.telegram.middleware import RequestContextMiddleware
 from drova_bot.telegram.routers import build_router
+from drova_bot.telegram.routers.feedback_channels import build_channel_router
 
 logger = structlog.get_logger(__name__)
 
@@ -126,9 +128,12 @@ def build_runtime(settings: Settings) -> Runtime:
     notification_store = NotificationStore(session_factory)
     updates_service = GameUpdatesService(notification_store, enabled=settings.game_updates_enabled)
     feedback_store = FeedbackStore(session_factory, encryptor)
+    bot = Bot(token=settings.telegram_bot_token or "")
+    channel_gateway = TelegramChannelGateway(bot)
+    feedback_service = FeedbackService(feedback_store, channel_gateway)
     client_factory = DefaultDrovaClientFactory(settings)
     service = BotService(
-        feedback_service=FeedbackService(feedback_store),
+        feedback_service=feedback_service,
         game_updates_service=updates_service,
         uow_factory=uow_factory,
         client_factory=client_factory,
@@ -137,16 +142,18 @@ def build_runtime(settings: Settings) -> Runtime:
         session_geo_resolver=geo_resolver.lookup_session,
     )
 
-    bot = Bot(token=settings.telegram_bot_token or "")
     dispatcher = Dispatcher()
     request_context = RequestContextMiddleware()
     dispatcher.message.middleware(request_context)
     dispatcher.callback_query.middleware(request_context)
+    dispatcher.my_chat_member.middleware(request_context)
+    dispatcher.include_router(build_channel_router())
     dispatcher.include_router(build_router())
+    dispatcher["feedback_service"] = feedback_service
     dispatcher["bot_service"] = service
     runtime = Runtime(bot=bot, dispatcher=dispatcher, engine=engine, geo_resolver=geo_resolver)
     runtime.feedback_worker = FeedbackWorker(
-        feedback_store, client_factory, TelegramFeedbackSender(bot)
+        feedback_store, client_factory, TelegramFeedbackSender(bot), channel_gateway=channel_gateway
     )
     if settings.game_updates_enabled:
         assert settings.steam_watcher_token is not None

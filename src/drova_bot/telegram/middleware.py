@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import structlog
 from aiogram import BaseMiddleware
-from aiogram.types import CallbackQuery, Message, TelegramObject
+from aiogram.types import CallbackQuery, ChatMemberUpdated, Message, TelegramObject
 
 logger = structlog.get_logger(__name__)
 
@@ -57,6 +57,8 @@ def hash_chat_id(chat_id: int | None) -> str | None:
 
 
 def _extract_chat_id(event: TelegramObject) -> int | None:
+    if isinstance(event, ChatMemberUpdated):
+        return event.chat.id
     if isinstance(event, Message):
         return event.chat.id
     if isinstance(event, CallbackQuery):

@@ -10,6 +10,13 @@ class InvalidCallbackData(ValueError):
 
 
 ACTION_ALIASES = {
+    "feedback_channel": "fc",
+    "feedback_channel_begin": "fcb",
+    "feedback_channel_confirm": "fcc",
+    "feedback_channel_cancel": "fcx",
+    "feedback_channel_mode": "fcm",
+    "feedback_channel_disconnect": "fcd",
+    "feedback_channel_back": "fcr",
     "feedback_notifications_mode": "fm",
     "game_updates": "un",
     "game_updates_page": "up",

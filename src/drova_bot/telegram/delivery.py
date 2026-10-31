@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from enum import Enum, auto
-from html import unescape
 from typing import Any, cast
 
 import structlog
@@ -13,11 +12,13 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Message,
 )
 
 from drova_bot.drova.errors import TelegramDeliveryFailed
 from drova_bot.exports import ExportFile
+from drova_bot.telegram.html import plain_html
 from drova_bot.telegram.keyboards import KeyboardSpec
 from drova_bot.telegram.renderers import RenderedMessage
 
@@ -53,6 +54,7 @@ async def answer_rendered(message: Message, rendered: RenderedMessage) -> Any:
             rendered.text,
             parse_mode=rendered.parse_mode,
             reply_markup=markup,
+            **_preview_options(rendered),
         )
     except TelegramBadRequest:
         logger.warning("telegram_html_fallback")
@@ -61,6 +63,7 @@ async def answer_rendered(message: Message, rendered: RenderedMessage) -> Any:
                 _plain_text(rendered.text),
                 parse_mode=None,
                 reply_markup=markup,
+                **_preview_options(rendered),
             )
         except TelegramBadRequest as exc:
             raise TelegramDeliveryFailed("telegram answer failed after fallback") from exc
@@ -73,6 +76,7 @@ async def edit_rendered_message(message: Message, rendered: RenderedMessage) -> 
             rendered.text,
             parse_mode=rendered.parse_mode,
             reply_markup=markup,
+            **_preview_options(rendered),
         )
     except TelegramBadRequest:
         logger.warning("telegram_html_fallback")
@@ -81,6 +85,7 @@ async def edit_rendered_message(message: Message, rendered: RenderedMessage) -> 
                 _plain_text(rendered.text),
                 parse_mode=None,
                 reply_markup=markup,
+                **_preview_options(rendered),
             )
         except TelegramBadRequest as exc:
             raise TelegramDeliveryFailed("telegram edit failed after fallback") from exc
@@ -100,6 +105,7 @@ async def edit_or_answer_rendered(
             rendered.text,
             parse_mode=rendered.parse_mode,
             reply_markup=markup,
+            **_preview_options(rendered),
         )
         return CallbackEditOutcome.EDITED
     except TelegramBadRequest as exc:
@@ -112,6 +118,7 @@ async def edit_or_answer_rendered(
                 _plain_text(rendered.text),
                 parse_mode=None,
                 reply_markup=markup,
+                **_preview_options(rendered),
             )
             return CallbackEditOutcome.EDITED
         except TelegramBadRequest as exc:
@@ -131,8 +138,14 @@ async def send_export_file(message: Message, export_file: ExportFile) -> Any:
 
 
 def _plain_text(text: str) -> str:
-    return unescape(text)
+    return plain_html(text)
 
 
 def _is_message_not_modified(exc: TelegramBadRequest) -> bool:
     return "message is not modified" in exc.message.casefold()
+
+
+def _preview_options(rendered: RenderedMessage) -> dict[str, Any]:
+    if rendered.disable_link_preview:
+        return {"link_preview_options": LinkPreviewOptions(is_disabled=True)}
+    return {}

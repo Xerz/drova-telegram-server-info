@@ -250,3 +250,5 @@ their current meaning. Append the BotFather command without changing existing co
 
 See `platform-updates.md` for the API v2 extension, linked launcher subscriptions,
 provider registry and backwards-compatible migration/delivery requirements.
+
+Channel feedback setup lives under `/feedback_notifications` → `Канал отзывов`, only in the connected private chat. Native channel selection and forwarded-channel fallback, previews and callbacks: `feedback-notifications.md`.

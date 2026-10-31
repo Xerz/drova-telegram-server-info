@@ -31,7 +31,8 @@
     "endpoints.json": "External, internal and empty endpoint groups.",
     "expected-messages.md": "Snapshot intent for key renderers.",
     "steam-digest.html": "Exact hourly digest with duplicate app observations and escaped titles.",
-    "feedback.json": "Synthetic deterministic feedback, midnight, usage overlap and client suffix collision."
+    "feedback.json": "Synthetic deterministic feedback, midnight, usage overlap and client suffix collision.",
+    "feedback-channel.json": "Synthetic Telegram channel selection, forwarding, rights and compact feedback contract."
   },
   "runtime": {
     "deployment.json": "Expected Compose images for default, release and fork deployments."

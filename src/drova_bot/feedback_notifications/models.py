@@ -1,10 +1,17 @@
 """Small feedback DTOs; no raw API payloads are persisted."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
+
+RecipientKind = Literal["personal", "channel"]
 
 
 class StaleFeedbackContext(Exception):
-    """A scan no longer belongs to the active account/subscription/credentials."""
+    """A scan or setup no longer belongs to the active account/settings."""
+
+
+class ChannelAlreadyBound(Exception):
+    """The target channel belongs to another merchant profile."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,6 +21,10 @@ class FeedbackSettings:
     generation: int = 0
     suspended: str | None = None
     example_text: str | None = None
+    destination_id: int | None = None
+    target_chat_id: int | None = None
+    title: str | None = None
+    kind: RecipientKind = "personal"
 
 
 @dataclass(slots=True)
@@ -23,6 +34,18 @@ class PollContext:
     generation: int
     encrypted_token: bytes
     timezone: str
+    destinations: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelDraft:
+    nonce: str
+    request_id: int
+    account_id: str
+    candidate_id: int | None
+    candidate_title: str | None
+    binding_generation: int | None
+    binding_id: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +61,10 @@ class DeliveryPart:
     text: str
     next_attempt_at: float
     attempts: int
+    destination_id: int
+    target_chat_id: int
+    generation: int
+    kind: RecipientKind
 
 
 def has_feedback(score: int | None, comment: str | None) -> bool:

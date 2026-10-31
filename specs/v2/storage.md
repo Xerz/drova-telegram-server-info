@@ -100,3 +100,5 @@ Do not share the bot database with the watcher. Atomicity and cleanup: `steam-up
 
 See `platform-updates.md` for the API v2 extension, linked launcher subscriptions,
 provider registry and backwards-compatible migration/delivery requirements.
+
+Feedback channel migration preserves personal queues and scan spacing while adding independent destinations and persistent setup drafts. See `feedback-notifications.md`.

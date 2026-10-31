@@ -1,10 +1,8 @@
 """Independent per-chat scans and recoverable Telegram delivery."""
 
 import asyncio
-import re
 from collections.abc import Callable
 from datetime import UTC, datetime
-from html import unescape
 from typing import Protocol
 
 import structlog
@@ -15,10 +13,16 @@ from cryptography.fernet import InvalidToken
 
 from drova_bot.application.protocols import DrovaClientFactory
 from drova_bot.drova.errors import DrovaPermissionDenied, DrovaUnauthorized, DrovaUnavailable
-from drova_bot.feedback_notifications.models import StaleFeedbackContext, has_feedback
+from drova_bot.feedback_notifications.channels import ChannelAccessDenied, ChannelGateway
+from drova_bot.feedback_notifications.models import (
+    RecipientKind,
+    StaleFeedbackContext,
+    has_feedback,
+)
 from drova_bot.feedback_notifications.renderers import render_notification
 from drova_bot.feedback_notifications.storage import FeedbackStore
 from drova_bot.storage.locks import chat_lock
+from drova_bot.telegram.html import plain_html
 from drova_bot.telegram.middleware import hash_chat_id
 
 logger = structlog.get_logger(__name__)
@@ -45,7 +49,7 @@ class TelegramFeedbackSender:
             ):
                 raise
             logger.warning("feedback_html_fallback", chat_id_hash=hash_chat_id(chat_id))
-            plain = unescape(re.sub(r"</?(?:b|code)>", "", text))
+            plain = plain_html(text)
             await self.bot.send_message(
                 chat_id, plain, parse_mode=None, link_preview_options=options, request_timeout=15
             )
@@ -59,9 +63,11 @@ class FeedbackWorker:
         sender: FeedbackSender,
         *,
         clock: Callable[[], datetime] | None = None,
+        channel_gateway: ChannelGateway | None = None,
     ) -> None:
         self.store, self.factory, self.sender = store, factory, sender
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.channel_gateway = channel_gateway
         self.semaphore = asyncio.Semaphore(4)
         self.tasks: dict[int, asyncio.Task[None]] = {}
 
@@ -112,7 +118,27 @@ class FeedbackWorker:
                     for s in reviews
                 }
                 example = messages[reviews[-1].uuid][0] if reviews else None
-                count = await self.store.ingest(ctx, messages, example, now)
+                channel_messages = {
+                    s.uuid: render_notification(
+                        s,
+                        sessions,
+                        stations,
+                        products,
+                        now=now,
+                        timezone=ctx.timezone,
+                        recipient="channel",
+                    )
+                    for s in reviews
+                }
+                channel_example = channel_messages[reviews[-1].uuid][0] if reviews else None
+                count = await self.store.ingest(
+                    ctx,
+                    messages,
+                    example,
+                    now,
+                    channel_messages=channel_messages,
+                    channel_example=channel_example,
+                )
                 logger.info(
                     "feedback_scan",
                     chat_id_hash=hash_chat_id(chat_id),
@@ -138,30 +164,64 @@ class FeedbackWorker:
                     await client.aclose()
 
     async def deliver(self, chat_id: int) -> None:
-        async with chat_lock(chat_id):
-            for job in await self.store.pending(chat_id):
+        await asyncio.gather(
+            self._deliver_kind(chat_id, "personal"), self._deliver_kind(chat_id, "channel")
+        )
+
+    async def _deliver_kind(self, chat_id: int, kind: RecipientKind) -> None:
+        # Bound each pass and release the owner lock between parts for settings/other recipient.
+        for _ in range(20):
+            async with chat_lock(chat_id):
+                jobs = await self.store.pending(chat_id, kind)
+                if not jobs:
+                    return
+                job = jobs[0]
                 now = self.clock()
                 if job.next_attempt_at > now.timestamp():
-                    break
+                    return
                 try:
-                    await self.sender.send(chat_id, job.text)
-                except TelegramForbiddenError:
-                    await self.store.suspend(chat_id, "telegram")
-                    break
+                    if kind == "channel":
+                        if self.channel_gateway is None:
+                            raise ChannelAccessDenied()
+                        await self.channel_gateway.validate(job.target_chat_id, chat_id)
+                    await self.sender.send(job.target_chat_id, job.text)
+                except (ChannelAccessDenied, TelegramForbiddenError):
+                    await self.store.suspend(
+                        chat_id, "permissions" if kind == "channel" else "telegram", kind=kind
+                    )
+                    return
                 except TelegramRetryAfter as exc:
                     await self.store.retry(job.id, now, max(1, exc.retry_after))
-                    break
+                    return
+                except TelegramBadRequest as exc:
+                    if kind == "channel" and any(
+                        code in exc.message.lower()
+                        for code in (
+                            "not enough rights",
+                            "chat not found",
+                            "chat_write_forbidden",
+                            "bot is not a member",
+                            "channel_private",
+                        )
+                    ):
+                        await self.store.suspend(chat_id, "permissions", kind=kind)
+                    else:
+                        await self.store.retry(
+                            job.id, now, min(3600, 60 * 2 ** min(job.attempts, 6))
+                        )
+                    return
                 except Exception:
                     await self.store.retry(job.id, now, min(3600, 60 * 2 ** min(job.attempts, 6)))
                     logger.warning(
                         "feedback_delivery_retry",
                         chat_id_hash=hash_chat_id(chat_id),
                         error_code="delivery_failed",
+                        recipient=kind,
                     )
-                    break
+                    return
                 else:
                     await self.store.complete(job.id)
-                    logger.info("feedback_sent", chat_id_hash=hash_chat_id(chat_id))
+                    logger.info("feedback_sent", chat_id_hash=hash_chat_id(chat_id), recipient=kind)
 
     async def _run_chat(self, chat_id: int) -> None:
         while True:

@@ -1,0 +1,11 @@
+{
+  "owner_chat_id": 101,
+  "user_id": 101,
+  "channel": {"id": -1000000000101, "type": "channel", "title": "Отзывы <А> & игры", "username": "synthetic_reviews"},
+  "private_channel": {"id": -1000000000202, "type": "channel", "title": "Закрытые отзывы"},
+  "shared": {"request_id": 123, "chat_id": -1000000000101, "title": "Отзывы <А> & игры"},
+  "forward_origin": {"type": "channel", "date": 1793404800, "chat": {"id": -1000000000101, "type": "channel", "title": "Отзывы <А> & игры"}, "message_id": 7},
+  "bot_member": {"status": "administrator", "user": {"id": 999, "is_bot": true, "first_name": "Test bot"}, "can_be_edited": false, "is_anonymous": false, "can_manage_chat": true, "can_delete_messages": false, "can_manage_video_chats": false, "can_restrict_members": false, "can_promote_members": false, "can_change_info": false, "can_invite_users": false, "can_post_messages": true, "can_post_stories": false, "can_edit_stories": false, "can_delete_stories": false},
+  "owner_member": {"status": "creator", "user": {"id": 101, "is_bot": false, "first_name": "Merchant"}, "is_anonymous": false},
+  "compact_lines": "подписка\n⭐⭐⭐☆☆\nКомментарий:\n"
+}

@@ -62,3 +62,5 @@ projections of public metadata read on 2026-10-15. Versions, hashes and channel 
 are preserved; CDN/torrent URLs, localization, rollout/device lists and unrelated fields
 are removed. Synthetic mutations in tests cover failure/preload branches; they are not
 claimed as captured real-world preload responses.
+
+`ui/feedback-channel.json` contains synthetic native/forwarded channel selection and administrator rights; no real channel IDs or account data.

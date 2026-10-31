@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import AsyncGenerator
 from dataclasses import replace
 from datetime import datetime, timedelta
 from html import unescape
@@ -33,12 +32,6 @@ from drova_bot.feedback_notifications.service import FeedbackService
 from drova_bot.feedback_notifications.storage import FeedbackStore
 from drova_bot.feedback_notifications.tables import FeedbackPartRow, FeedbackSeenRow
 from drova_bot.feedback_notifications.worker import FeedbackWorker, TelegramFeedbackSender
-from drova_bot.storage import (
-    TokenEncryptor,
-    create_database_engine,
-    create_schema,
-    make_session_factory,
-)
 from drova_bot.storage.repositories import ChatProfileRepository
 
 FIXTURES = Path(__file__).resolve().parents[1] / "specs/v2/fixtures"
@@ -140,18 +133,6 @@ async def test_feedback_api_account_query_and_token_renewal() -> None:
     assert route.calls[1].request.headers["X-Auth-Token"] == "renewed"
 
 
-@pytest.fixture
-async def store(tmp_path: Path) -> AsyncGenerator[FeedbackStore]:
-    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'feedback.sqlite'}")
-    await create_schema(engine)
-    factory = make_session_factory(engine)
-    encryptor = TokenEncryptor(TokenEncryptor.generate_key())
-    async with factory.begin() as session:
-        repo = ChatProfileRepository(session, encryptor)
-        await repo.connect_token(101, drova_user_id="owner-1", proxy_token="secret-1")
-        await repo.connect_token(202, drova_user_id="owner-2", proxy_token="secret-2")
-    yield FeedbackStore(factory, encryptor)
-    await engine.dispose()
 
 
 async def ingest(store: FeedbackStore, ctx: Any, messages: Any = None) -> int:
@@ -167,7 +148,10 @@ async def test_panel_auth_defaults_and_idempotent_buttons(store: FeedbackStore) 
     panel = await service.panel(101)
     assert "Сейчас: выключены" in panel.text and "Демонстрационный пример" in panel.text
     assert panel.keyboard is not None
-    assert [[b.text for b in row] for row in panel.keyboard.rows] == [["Включить", "Выключить"]]
+    assert [[b.text for b in row] for row in panel.keyboard.rows] == [
+        ["Включить", "Выключить"],
+        ["Канал отзывов"],
+    ]
     assert "включены" in (await service.set_enabled(101, True)).text
     state = await store.settings(101)
     await service.set_enabled(101, True)
@@ -577,8 +561,9 @@ async def test_sender_plain_fallback_preserves_user_text_and_disables_previews()
     assert bot.calls[1][2]["link_preview_options"].is_disabled
 
 
-def test_aborted_session_keeps_its_actual_status() -> None:
-    assert "прервана" in notification(replace(SESSIONS[0], status="ABORTED"))[0]
+def test_feedback_omits_session_status() -> None:
+    assert "прервана" not in notification(replace(SESSIONS[0], status="ABORTED"))[0]
+    assert "завершена" not in notification()[0]
 
 
 @pytest.mark.asyncio

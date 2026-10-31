@@ -93,3 +93,5 @@ Compose uses an optional steam profile. The bot survives watcher outages. See `s
 
 See `platform-updates.md` for the API v2 extension, linked launcher subscriptions,
 provider registry and backwards-compatible migration/delivery requirements.
+
+Feedback channels use the same bot process/database and credentials; no additional environment variables or services. Receive `my_chat_member` updates for lost publication rights. No existing channel is auto-connected.

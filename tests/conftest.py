@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -20,6 +21,14 @@ from drova_bot.domain.models import (
     UsagePeriod,
     UsageStat,
 )
+from drova_bot.feedback_notifications.storage import FeedbackStore
+from drova_bot.storage import (
+    TokenEncryptor,
+    create_database_engine,
+    create_schema,
+    make_session_factory,
+)
+from drova_bot.storage.repositories import ChatProfileRepository
 from tests.live.harness import live_skip_reason
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -154,9 +163,9 @@ def ui_profile(ui_state: dict[str, Any]) -> ChatProfile:
 
 @pytest.fixture
 def ui_now(ui_state: dict[str, Any]) -> datetime:
-    return datetime.fromisoformat(
-        ui_state["clock"]["now_utc"].replace("Z", "+00:00")
-    ).astimezone(UTC)
+    return datetime.fromisoformat(ui_state["clock"]["now_utc"].replace("Z", "+00:00")).astimezone(
+        UTC
+    )
 
 
 @pytest.fixture
@@ -209,3 +218,17 @@ def ui_server_source() -> ServerSource:
 
 def load_api_response(filename: str) -> Any:
     return load_fixture(f"api/{filename}")["response"]
+
+
+@pytest.fixture
+async def store(tmp_path: Path) -> AsyncGenerator[FeedbackStore]:
+    engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'feedback.sqlite'}")
+    await create_schema(engine)
+    factory = make_session_factory(engine)
+    encryptor = TokenEncryptor(TokenEncryptor.generate_key())
+    async with factory.begin() as session:
+        repo = ChatProfileRepository(session, encryptor)
+        await repo.connect_token(101, drova_user_id="owner-1", proxy_token="secret-1")
+        await repo.connect_token(202, drova_user_id="owner-2", proxy_token="secret-2")
+    yield FeedbackStore(factory, encryptor)
+    await engine.dispose()

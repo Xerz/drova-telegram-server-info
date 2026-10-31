@@ -86,3 +86,5 @@ Steam metadata live checks are opt-in; the full matrix is in `steam-updates.md`.
 
 See `platform-updates.md` for the API v2 extension, linked launcher subscriptions,
 provider registry and backwards-compatible migration/delivery requirements.
+
+Channel setup, independent recipient delivery, populated migration and shared polling acceptance are defined in `feedback-notifications.md`.

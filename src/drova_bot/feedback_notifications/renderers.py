@@ -3,10 +3,11 @@
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from html import escape
+from urllib.parse import quote
 
 from drova_bot.domain.formatters import datetime_from_ms, format_session_duration
 from drova_bot.domain.models import Session
-from drova_bot.feedback_notifications.models import ClientUsage, FeedbackSettings
+from drova_bot.feedback_notifications.models import ClientUsage, FeedbackSettings, RecipientKind
 from drova_bot.telegram.callbacks import CallbackSpec
 from drova_bot.telegram.keyboards import ButtonSpec, KeyboardSpec
 from drova_bot.telegram.renderers import RenderedMessage
@@ -56,6 +57,7 @@ def render_notification(
     *,
     now: datetime,
     timezone: str,
+    recipient: RecipientKind = "personal",
 ) -> list[str]:
     start = datetime_from_ms(session.created_on_ms, timezone)
     finish_ms = (
@@ -68,24 +70,24 @@ def render_notification(
     game = escape(product_titles.get(session.product_id, "Неизвестная игра")[:160])
     client = f"…{session.client_id[-6:]}" if session.client_id else "неизвестен"
     billing = {"subscription": "подписка", "prepaid": "предоплата", "trial": "пробная"}
-    status = {"FINISHED": "завершена", "ABORTED": "прервана"}.get(
-        (session.status or "FINISHED").upper(), session.status or "завершена"
-    )
     duration = format_session_duration(max(0, (finish_ms - session.created_on_ms) // 1000))
+    url = f"https://drova.io/stations/{quote(session.server_id, safe='')}"
     prefix = (
-        f"<b>Новый отзыв</b>\n\n<b>{station}</b>\n{game} · клиент <code>{escape(client)}</code>\n"
+        f'<b>Новый отзыв</b>\n\n<b><a href="{url}">{station}</a></b>\n'
+        f"{game} · клиент <code>{escape(client)}</code>\n"
         f"{start:%d.%m %H:%M} → {finish:%d.%m %H:%M}\n"
         f"{duration} · {escape(billing.get(session.billing_type or '', 'тип оплаты неизвестен'))}"
-        f" · {escape(status[:80])}\n\n{rating_stars(session.score)}\n\nКомментарий:\n"
+        f"\n{rating_stars(session.score)}\nКомментарий:\n"
     )
     usage = client_usage(session, sessions, now=now)
     if usage is None:
         suffix = "\n\nСтатистика клиента недоступна."
     else:
         qualifier = "не менее " if usage.incomplete else ""
+        pronoun = "наши" if recipient == "channel" else "ваши"
         suffix = (
             "\n\n<b>Этот клиент за последние 30 дней</b>\n"
-            f"Все ваши станции: {qualifier}{_hours(usage.total_seconds)}\n"
+            f"Все {pronoun} станции: {qualifier}{_hours(usage.total_seconds)}\n"
             f"Эта станция: {qualifier}{_hours(usage.station_seconds)}"
         )
     comment = (
@@ -111,61 +113,136 @@ def render_notification(
     return parts
 
 
-def render_panel(settings: FeedbackSettings) -> RenderedMessage:
-    state = "включены" if settings.enabled else "выключены"
+def _example(settings: FeedbackSettings, recipient: RecipientKind) -> str:
+    if settings.example_text:
+        return "<b>Пример уведомления</b>\n\n" + settings.example_text
+    demo = Session(
+        uuid="demo",
+        server_id="demo",
+        merchant_id="demo",
+        product_id="demo",
+        client_id="demo-123456",
+        creator_ip=None,
+        created_on_ms=1767294000000,
+        finished_on_ms=1767297600000,
+        billing_type="subscription",
+        score=3,
+        score_text="Спасибо за игру!",
+    )
+    text = render_notification(
+        demo,
+        [demo],
+        {"demo": "Станция 1"},
+        {"demo": "Игра"},
+        now=datetime(2026, 1, 1, 21, tzinfo=UTC),
+        timezone="Asia/Yekaterinburg",
+        recipient=recipient,
+    )[0]
+    return "<b>Демонстрационный пример · вымышленные данные</b>\n\n" + text
+
+
+def _state(settings: FeedbackSettings) -> str:
+    return (
+        "приостановлены"
+        if settings.enabled and settings.suspended
+        else ("включены" if settings.enabled else "выключены")
+    )
+
+
+def _suspension(settings: FeedbackSettings) -> list[str]:
+    if not settings.enabled:
+        return []
+    if settings.suspended == "auth":
+        return ["Обновите токен через /token или нажмите «Включить»."]
+    if settings.suspended == "permissions":
+        return ["Проверьте права публикации у вас и бота в канале и нажмите «Включить»."]
     if settings.suspended:
-        state = "приостановлены"
+        return ["Разблокируйте бота и нажмите «Включить»."]
+    return []
+
+
+def _button(
+    text: str, action: str, *, control: str | None = None, draft_id: str | None = None
+) -> ButtonSpec:
+    return ButtonSpec(text, CallbackSpec(action=action, control=control, draft_id=draft_id).pack())
+
+
+def render_panel(
+    settings: FeedbackSettings, channel: FeedbackSettings | None = None
+) -> RenderedMessage:
+    channel = channel or FeedbackSettings(kind="channel")
     lines = [
         "<b>Уведомления об отзывах</b>",
-        f"Сейчас: {state}",
+        f"Сейчас: {_state(settings)}",
         "",
         "Новые оценки и комментарии после сессий на всех ваших станциях.",
+        *_suspension(settings),
+        "",
+        f"Канал: {escape(channel.title or 'не подключён')}"
+        + (f" · {_state(channel)}" if channel.target_chat_id is not None else ""),
+        "",
+        _example(settings, "personal"),
     ]
-    if settings.suspended:
-        lines += [
-            "Обновите токен через /token или нажмите «Включить»."
-            if settings.suspended == "auth"
-            else "Разблокируйте бота и нажмите «Включить»."
-        ]
-    if settings.example_text:
-        lines += ["", "<b>Пример уведомления</b>", "", settings.example_text]
-    else:
-        demo = Session(
-            uuid="demo",
-            server_id="demo",
-            merchant_id="demo",
-            product_id="demo",
-            client_id="demo-123456",
-            creator_ip=None,
-            created_on_ms=1767294000000,
-            finished_on_ms=1767297600000,
-            billing_type="subscription",
-            score=3,
-            score_text="Спасибо за игру!",
-        )
-        example = render_notification(
-            demo,
-            [demo],
-            {"demo": "Станция 1"},
-            {"demo": "Игра"},
-            now=datetime(2026, 1, 1, 21, tzinfo=UTC),
-            timezone="Asia/Yekaterinburg",
-        )[0]
-        lines += ["", "<b>Демонстрационный пример · вымышленные данные</b>", "", example]
     return RenderedMessage(
         "\n".join(lines),
         KeyboardSpec(
             [
                 [
-                    ButtonSpec(
-                        "Включить",
-                        CallbackSpec(action="feedback_notifications_mode", control="on").pack(),
-                    ),
-                    ButtonSpec(
-                        "Выключить",
-                        CallbackSpec(action="feedback_notifications_mode", control="off").pack(),
-                    ),
-                ]
+                    _button("Включить", "feedback_notifications_mode", control="on"),
+                    _button("Выключить", "feedback_notifications_mode", control="off"),
+                ],
+                [_button("Канал отзывов", "feedback_channel")],
             ]
         ),
+        disable_link_preview=True,
+    )
+
+
+def render_channel_panel(settings: FeedbackSettings) -> RenderedMessage:
+    lines = ["<b>Канал отзывов</b>"]
+    rows: list[list[ButtonSpec]] = []
+    if settings.target_chat_id is None:
+        lines += ["Канал не подключён."]
+        rows += [[_button("Подключить канал", "feedback_channel_begin")]]
+    else:
+        lines += [
+            escape(settings.title or "Канал"),
+            f"Сейчас: {_state(settings)}",
+            *_suspension(settings),
+        ]
+        revision = f"{settings.destination_id}-{settings.generation}"
+        rows += [
+            [
+                _button("Включить", "feedback_channel_mode", control="on", draft_id=revision),
+                _button("Выключить", "feedback_channel_mode", control="off", draft_id=revision),
+            ],
+            [_button("Сменить канал", "feedback_channel_begin")],
+            [_button("Отключить канал", "feedback_channel_disconnect", draft_id=revision)],
+        ]
+    lines += [
+        "",
+        "Все новые отзывы о наших станциях публикуются автоматически.",
+        "Реакции можно включить в настройках канала.",
+        "",
+        _example(settings, "channel"),
+    ]
+    rows += [[_button("Назад", "feedback_channel_back")]]
+    return RenderedMessage("\n".join(lines), KeyboardSpec(rows), disable_link_preview=True)
+
+
+def render_channel_preview(title: str, settings: FeedbackSettings, nonce: str) -> RenderedMessage:
+    return RenderedMessage(
+        "<b>Подключение канала отзывов</b>\n"
+        + escape(title)
+        + "\n\n"
+        + _example(settings, "channel")
+        + "\n\nПосле включения будут публиковаться только новые отзывы.",
+        KeyboardSpec(
+            [
+                [_button("Включить публикацию", "feedback_channel_confirm", draft_id=nonce)],
+                [_button("Выбрать другой", "feedback_channel_begin")],
+                [_button("Отмена", "feedback_channel_cancel", draft_id=nonce)],
+            ]
+        ),
+        disable_link_preview=True,
     )

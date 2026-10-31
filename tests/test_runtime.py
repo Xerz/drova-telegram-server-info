@@ -48,7 +48,13 @@ async def test_build_runtime_wires_service_and_router(tmp_path: Path) -> None:
     runtime = app.build_runtime(settings)
     try:
         assert "bot_service" in runtime.dispatcher.workflow_data
-        assert runtime.dispatcher.sub_routers[0].name == "drova_bot_core"
+        assert [r.name for r in runtime.dispatcher.sub_routers] == [
+            "feedback_channels",
+            "drova_bot_core",
+        ]
+        updates = runtime.dispatcher.resolve_used_update_types()
+        assert "my_chat_member" in updates
+        assert "channel_post" not in updates and "message_reaction" not in updates
     finally:
         await runtime.close()
 

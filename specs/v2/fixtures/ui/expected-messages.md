@@ -75,7 +75,7 @@ City G
 ## `/feedback_notifications`
 
 Synthetic intent from `feedback.json`: the panel starts off, contains a clearly marked
-demo before an account snapshot is available, and has one row `Включить | Выключить`.
+demo before an account snapshot is available, and has rows `Включить | Выключить` and `Канал отзывов`.
 The same-account review example and standalone notification contain:
 
 ```text
@@ -84,10 +84,8 @@ The same-account review example and standalone notification contain:
 Станция <А>
 Desktop · клиент …123456
 13.10 21:50 → 14.10 00:37
-2 ч 47 мин · подписка · завершена
-
+2 ч 47 мин · подписка
 ⭐⭐⭐☆☆
-
 Комментарий:
 Всё хорошо <спасибо> & удачи.
 
@@ -98,5 +96,5 @@ Desktop · клиент …123456
 
 Dynamic HTML characters are escaped in Telegram HTML. Missing comment is
 `Комментарий не оставлен`; missing score is `Оценка не указана`. A truncated
-30-day window prefixes both totals with `не менее`. A finished `ABORTED` session
-shows `прервана`. Long comments continue in separately valid messages without loss.
+30-day window prefixes both totals with `не менее`. Session status is omitted for all finished sessions. Station titles are bold links to
+`https://drova.io/stations/{UUID}`. Channel variants say `Все наши станции`. Long comments continue in separately valid messages without loss.

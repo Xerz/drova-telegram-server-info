@@ -91,3 +91,5 @@ The account menu includes `Обновления игр`. Full contract: `steam-u
 
 See `platform-updates.md` for the API v2 extension, linked launcher subscriptions,
 provider registry and backwards-compatible migration/delivery requirements.
+
+Feedback notification settings also support one independently enabled publication channel per connected profile. Setup and public wording: `feedback-notifications.md`.

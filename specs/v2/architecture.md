@@ -96,3 +96,5 @@ SteamCMD is an async PTY subprocess, isolated from Telegram polling. See `steam-
 
 See `platform-updates.md` for the API v2 extension, linked launcher subscriptions,
 provider registry and backwards-compatible migration/delivery requirements.
+
+Feedback source scans are shared by independent personal/channel destinations; channel setup/rights use an injected Telegram gateway. See `feedback-notifications.md`.

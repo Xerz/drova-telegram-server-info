@@ -6,7 +6,8 @@
 preserving all existing command ordering, and include it in `/help`.
 The panel contains `Уведомления об отзывах`, `Сейчас: выключены/включены`,
 `Новые оценки и комментарии после сессий на всех ваших станциях.`, a notification
-example and one keyboard row: `Включить`, `Выключить`. Desired-state callbacks are
+example, a control row `Включить`, `Выключить`, channel status and `Канал отзывов`.
+Desired-state callbacks are
 idempotent and edit the same message. A suspended subscription explains the required
 token update or explicit enable. Off always works without a Drova request.
 
@@ -15,7 +16,7 @@ available use a clearly labelled synthetic demonstration. Never embed pilot acco
 data in production examples or committed fixtures.
 
 Notification: `Новый отзыв`, station, game, last six client ID characters, local
-start/end dates and times, duration, billing/status, score, comment, client usage for
+start/end dates and times, duration, billing, score, comment, client usage for
 all owned stations and this station over 30 days. Ratings are five positions,
 `⭐` filled and `☆` empty (3 = `⭐⭐⭐☆☆`). Missing score: `Оценка не указана`;
 missing/whitespace-only comment: `Комментарий не оставлен`. Escape dynamic HTML.
@@ -24,7 +25,7 @@ units including markup. Panel examples may use the first part of a long review.
 
 Only finished sessions (`finished_on` present) with integer score 1..5 or a nonblank
 comment qualify. Booleans, strings, floats and out-of-range scores normalize to null.
-Send only the first observation per chat/account/session; edits or later comments
+Send only the first observation per destination/account/session; edits or later comments
 never produce another event. Freeze the first observed content for delivery retries.
 
 ## Polling and statistics
@@ -89,3 +90,86 @@ isolation, four-scan concurrency and persisted minute spacing; off/logout/accoun
 races; migration of existing populated database; runtime cancellation. Full offline
 pytest, ruff and mypy are required. Live checks remain opt-in and read-only. Deployment
 is a separate action.
+
+## Channel publication
+
+The personal panel retains its example and desired-state buttons and adds the channel
+status and `Канал отзывов`. No new command; command ordering stays unchanged. One channel
+per connected merchant profile, for all its stations, independent of personal delivery.
+A Telegram channel can belong to only one merchant profile, including disabled bindings.
+Native Telegram reactions are configured by channel administrators; the bot does not
+subscribe to reaction updates or change reaction settings.
+
+All newly rendered personal/channel notifications use a bold station link to
+`https://drova.io/stations/{percent-encoded UUID}`, without link previews. Do not render
+any session status. Billing, rating and `Комментарий:` are consecutive lines, without
+blank lines around the rating. Personal usage says `Все ваши станции`; channel usage
+says `Все наши станции`. Both use the existing fields, statistics and lossless splitting.
+The renderer accepts an explicit recipient kind. Plain fallback strips supported HTML
+and preserves station link URLs. Existing frozen delivery text is not rewritten.
+
+### Private setup wizard
+
+Only the connected merchant's private chat may manage publication. `Канал отзывов`
+opens a channel panel with current title/status/example, `Включить`/`Выключить`,
+`Сменить канал`, `Отключить канал`, `Назад`; without a binding show `Подключить канал`.
+The connect/change wizard has a native reply-keyboard `Выбрать канал` button requesting
+channel selection and bot administrator publication rights, plus `Отмена`. Forwarding a
+channel message is a fallback; trust only Telegram's MessageOriginChannel, never text,
+usernames, forwarded-user names or hidden origins. Both public/private channels work.
+
+Persist a random request ID/nonce, initiating user, Drova account, candidate channel and
+15-minute expiry in SQLite. New wizard replaces the old draft. Validate chat type, owner
+or administrator publication rights of the initiating user, and bot administrator
+publication rights using Telegram reads. Show candidate title and channel-specific
+preview privately with `Включить публикацию`, `Выбрать другой`, `Отмена`. Revalidate on
+confirmation and enable atomically. No setup/test posts. Reject expired, replayed,
+foreign-user/account and stale-binding confirmations; remove temporary reply keyboards
+when the wizard ends. Old binding keeps working until replacement is confirmed.
+
+Desired-state buttons are idempotent. Off retains binding, cancels only its pending
+parts and invalidates in-flight work. Disconnect removes binding and channel state.
+First enable/re-enable/replacement silently baselines only that recipient. A repeated
+confirmation cannot resurrect a disconnected binding. Same-account token replacement
+preserves binding and preferences; logout/account change clears binding/draft/delivery.
+
+### Shared polling, independent recipients
+
+Migration `0005_feedback_channels` follows `0004_feedback_notifications`. Preserve
+personal settings, seen keys, exact queued text, retry state and polling timestamps;
+invalidate cached examples in the previous format (show a labelled demo until a fresh scan);
+create no channel bindings. Explicit destination records carry kind, target Telegram ID,
+owner profile/account, enabled/initialized/suspended flags and generation. Seen keys and
+outbox parts belong to a destination. A shared source owns credential generation,
+auth suspension, last scan times and separately rendered example caches.
+
+One existing bounded 1000-session/minute scan serves all enabled, unsuspended recipients
+of a profile, including channel-only mode. Each recipient has an independent silent
+baseline, deduplication and multipart retry queue. Freeze/render both variants from the
+same snapshot and clock. Atomically persist seen keys and messages, guarded by source
+credentials and each recipient generation. Enabling/disabling one recipient must not
+reset the other. Persist minute spacing even when all recipients are off.
+
+Deliver each recipient separately; a failed/delayed part blocks only its own queue.
+Before each channel part recheck current binding/account/generation and user/bot rights.
+Network failures retry; lost access suspends the channel and cancels its pending parts.
+Handle channel `my_chat_member` updates to suspend on lost bot publication rights, never
+automatically resume. Resume requires explicit enable, rights check and a quiet baseline.
+A blocked private recipient must not suspend channel delivery, or vice versa. Final Drova
+authorization errors suspend the shared source; valid same-account credentials resume
+without discarding baselines or queues. No database transaction spans network I/O.
+Serialize delivery/settings/credential changes with the existing per-profile lock.
+Do not route channel posts into merchant commands. Subscribe to `my_chat_member` but
+not channel posts/reactions. Preserve safe logging and graceful task cancellation.
+
+### Channel acceptance
+
+Add synthetic Telegram fixtures for native selection, forward origins, rights, membership
+loss and HTML previews. Test private auth and wizard actions, public/private channels,
+expiry/replay/foreign actor, failed rights reads and confirmation rechecks, binding
+uniqueness, cancellation/replacement/disconnect and stale buttons. Test four delivery
+combinations, shared API request/minute/concurrency, independent baselines/seen/retries,
+permissions loss and suspension, account/token/logout races and restart/migration of a
+populated 0004 database. Verify compact personal/channel HTML, star whitespace, URLs,
+long comments and plain fallback. Run full offline pytest, ruff and mypy. Publication
+and production deployment remain a separate action.
