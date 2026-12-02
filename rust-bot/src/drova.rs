@@ -1,0 +1,196 @@
+use anyhow::{Context, Result, bail};
+use reqwest::{Client, Method, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use url::Url;
+
+#[derive(Clone, Deserialize)]
+pub struct Session {
+    pub uuid: String,
+    pub server_id: String,
+    pub created_on: i64,
+    pub finished_on: Option<i64>,
+    pub product_id: Option<String>,
+    pub client_id: Option<String>,
+    pub billing_type: Option<String>,
+    pub status: Option<String>,
+    pub score_text: Option<String>,
+}
+#[derive(Clone, Deserialize)]
+pub struct Station {
+    pub uuid: String,
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    pub published: Option<bool>,
+    pub allow_desktop: Option<bool>,
+    pub disable_updates: Option<bool>,
+    pub city_name: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct Account {
+    pub uuid: String,
+}
+
+pub fn sessions(value: Value) -> Result<Vec<Session>> {
+    if value.is_array() {
+        return Ok(serde_json::from_value(value)?);
+    }
+    let payload = value.get("sessions").context("missing sessions")?;
+    Ok(serde_json::from_value(payload.clone())?)
+}
+pub fn id(value: &str) -> Result<&str> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        bail!("invalid Drova identifier")
+    }
+    Ok(value)
+}
+#[derive(Debug)]
+pub struct Rejected(pub StatusCode);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Drova HTTP {}", self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
+pub struct Drova<'a> {
+    pub base: &'a Url,
+    pub http: &'a Client,
+    pub token: String,
+}
+impl Drova<'_> {
+    async fn transmit(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        auth: bool,
+    ) -> Result<reqwest::Response> {
+        let url = self.base.join(path).context("invalid Drova request path")?;
+        if url.origin() != self.base.origin() {
+            bail!("unsafe Drova request URL")
+        }
+        let mut req = self.http.request(method, url).query(query);
+        if auth {
+            req = req.header("X-Auth-Token", &self.token);
+        }
+        if let Some(body) = body {
+            req = req.json(body);
+        }
+        req.send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Drova unavailable"))
+    }
+    async fn decode(response: reqwest::Response) -> Result<Value> {
+        if !response.status().is_success() {
+            return Err(Rejected(response.status()).into());
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| anyhow::anyhow!("Drova body unavailable"))?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid Drova response"))
+    }
+    pub async fn read(&mut self, path: &str, query: &[(&str, &str)], auth: bool) -> Result<Value> {
+        let mut renewed = false;
+        for attempt in 0..3 {
+            let response = self.transmit(Method::GET, path, query, None, auth).await;
+            match response {
+                Ok(r)
+                    if r.status() == StatusCode::UNAUTHORIZED
+                        && auth
+                        && !renewed
+                        && attempt < 2 =>
+                {
+                    let renewed_response = self
+                        .transmit(
+                            Method::POST,
+                            "/token-verifier/renewProxyToken",
+                            &[],
+                            Some(&json!({"proxy_token":self.token})),
+                            false,
+                        )
+                        .await?;
+                    let body = Self::decode(renewed_response).await?;
+                    self.token = body["proxyToken"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .context("invalid renewal response")?
+                        .to_owned();
+                    renewed = true;
+                }
+                Ok(r)
+                    if (r.status().is_server_error()
+                        || r.status() == StatusCode::TOO_MANY_REQUESTS)
+                        && attempt < 2 =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
+                }
+                Err(_) if attempt < 2 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
+                }
+                other => return Self::decode(other?).await,
+            }
+        }
+        bail!("Drova retry limit exceeded")
+    }
+    pub async fn write_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        Self::decode(self.transmit(method, path, &[], body, true).await?).await
+    }
+    pub async fn account(&mut self) -> Result<Account> {
+        let a: Account =
+            serde_json::from_value(self.read("/accounting/myaccount", &[], true).await?)
+                .context("invalid account shape")?;
+        id(&a.uuid)?;
+        Ok(a)
+    }
+    pub async fn stations(&mut self, owner: &str) -> Result<Vec<Station>> {
+        let mut stations: Vec<Station> = serde_json::from_value(
+            self.read("/server-manager/servers", &[("user_id", owner)], true)
+                .await?,
+        )
+        .context("invalid station list")?;
+        stations.retain(|s| id(&s.uuid).is_ok());
+        stations.sort_by(|x, y| {
+            x.name
+                .to_lowercase()
+                .cmp(&y.name.to_lowercase())
+                .then_with(|| x.uuid.cmp(&y.uuid))
+        });
+        Ok(stations)
+    }
+    pub async fn session_page(
+        &mut self,
+        owner: &str,
+        station: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Session>> {
+        let scope = station.map_or(("merchant_id", owner), |id| ("server_id", id));
+        let limit = limit.to_string();
+        let mut rows = sessions(
+            self.read(
+                "/session-manager/sessions",
+                &[scope, ("limit", &limit)],
+                true,
+            )
+            .await?,
+        )?;
+        rows.sort_by(|a, b| b.created_on.cmp(&a.created_on));
+        Ok(rows)
+    }
+}
