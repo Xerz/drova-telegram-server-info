@@ -1,4 +1,4 @@
-use crate::telegram::Telegram;
+use crate::{notices::Watcher, telegram::Telegram};
 use anyhow::{Context, Result};
 use drova_telegram_rust::{
     command,
@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const COMMANDS: &[(&str, &str)] = &[
+    ("game_updates", "Обновления игр"),
+    ("feedback_notifications", "Уведомления об отзывах"),
     ("start", "Подключение и состояние бота"),
     ("help", "Справка по командам"),
     ("token", "Подключить Drova proxy token"),
@@ -57,11 +59,13 @@ const MISSING: &str = "Команда не найдена. Используйт�
 const UNAUTHORIZED: &str = "Токен недействителен. Подключите новый через /token.";
 
 pub struct App {
-    store: Store,
+    pub(crate) store: Store,
     pub telegram: Telegram,
     http: Client,
     base: Url,
     username: String,
+    pub(crate) bot_id: Option<i64>,
+    pub(crate) watcher: Option<Watcher>,
     pending: HashMap<u64, Pending>,
     counter: u64,
     catalog: Catalog,
@@ -80,6 +84,10 @@ enum Operation {
     },
     Promo {
         minutes: u32,
+    },
+    HideProductEverywhere {
+        product: String,
+        targets: Vec<String>,
     },
     Product {
         station: String,
@@ -120,6 +128,8 @@ impl App {
         http: Client,
         base: Url,
         username: String,
+        bot_id: Option<i64>,
+        watcher: Option<Watcher>,
     ) -> Self {
         Self {
             store,
@@ -127,6 +137,8 @@ impl App {
             http,
             base,
             username,
+            bot_id,
+            watcher,
             pending: HashMap::new(),
             counter: chrono::Utc::now().timestamp_micros() as u64,
             catalog: Catalog::new(),
@@ -224,6 +236,28 @@ impl App {
             .unwrap_or_default();
         let station = values.get("s").copied().unwrap_or_default();
         let (cmd, arg) = match act {
+            "fm" => (
+                "feedback_personal_mode",
+                if values.get("m") == Some(&"1") {
+                    "on"
+                } else {
+                    "off"
+                },
+            ),
+            "fc" | "fcr" => ("feedback_channel", ""),
+            "fcm" => (
+                "feedback_channel_mode",
+                if values.get("m") == Some(&"1") {
+                    "on"
+                } else {
+                    "off"
+                },
+            ),
+            "fcd" => ("feedback_disconnect", ""),
+            "un" | "up" => ("game_updates", ""),
+            "um" => ("game_mode", values.get("m").copied().unwrap_or_default()),
+            "ua" => ("game_add", values.get("g").copied().unwrap_or_default()),
+            "ur" => ("game_remove", values.get("g").copied().unwrap_or_default()),
             "sa" => ("station_all", ""),
             "ss" => ("select", station),
             "sp" => ("station", ""),
@@ -245,6 +279,10 @@ impl App {
             "gs" => ("game", values.get("g").copied().unwrap_or_default()),
             "gh" => ("game_hide", values.get("g").copied().unwrap_or_default()),
             "gw" => ("game_show", values.get("g").copied().unwrap_or_default()),
+            "gt" | "ga" => (
+                "game_hide_all",
+                values.get("g").copied().unwrap_or_default(),
+            ),
             "rp" => (
                 "publish_choice",
                 values.get("e").copied().unwrap_or_default(),
@@ -267,14 +305,14 @@ impl App {
         };
         self.handle(chat, cmd, arg, page).await
     }
-    fn drova(&self, token: &str) -> Drova<'_> {
+    pub(crate) fn drova(&self, token: &str) -> Drova<'_> {
         Drova {
             base: &self.base,
             http: &self.http,
             token: token.to_owned(),
         }
     }
-    fn save_renewed(&self, chat: i64, old: &str, current: &str) -> Result<()> {
+    pub(crate) fn save_renewed(&self, chat: i64, old: &str, current: &str) -> Result<()> {
         if old != current {
             self.store.renew(chat, old, current)?;
         }
@@ -290,7 +328,7 @@ impl App {
             .iter()
             .filter_map(|p| {
                 Some((
-                    p["uuid"].as_str()?.to_owned(),
+                    drova_telegram_rust::drova::product_id(p)?.to_owned(),
                     p["title"].as_str().or(p["name"].as_str())?.to_owned(),
                 ))
             })
@@ -298,6 +336,20 @@ impl App {
     }
 
     async fn handle(&mut self, chat: i64, cmd: &str, args: &str, page: usize) -> Result<Out> {
+        if matches!(
+            cmd,
+            "feedback_notifications"
+                | "feedback_channel"
+                | "feedback_personal_mode"
+                | "feedback_channel_mode"
+                | "feedback_disconnect"
+                | "game_updates"
+                | "game_mode"
+                | "game_add"
+                | "game_remove"
+        ) {
+            return Ok(self.notice_command(chat, cmd, args, page).await?.into());
+        }
         match cmd {
             "help" => {
                 return Ok(format!(
@@ -413,6 +465,7 @@ impl App {
                     | "session_select"
                     | "station_manage"
                     | "manage"
+                    | "disabled"
                     | "current"
                     | "stations"
             )
@@ -566,27 +619,209 @@ impl App {
                     out.join("\n\n").into()
                 }
             }
-            "account" | "usage" | "promocodes" => {
-                let path = match cmd {
-                    "account" => {
-                        format!("/accounting/prepaid/prepaid_stats4merchant/{}", id(owner)?)
+            "account" => {
+                let owner = id(owner)?;
+                let stats = client
+                    .read(
+                        &format!("/accounting/prepaid/prepaid_stats4merchant/{owner}"),
+                        &[],
+                        true,
+                    )
+                    .await?;
+                let deals = client
+                    .read("/accounting/tinkoff/prepaid/getOpenedDeals", &[], true)
+                    .await?;
+                let settlements = client
+                    .read(
+                        &format!("/accounting/prepaid/list4merchant/{owner}"),
+                        &[],
+                        true,
+                    )
+                    .await?;
+                let mut lines = vec!["Аккаунт".to_string(), "".into(), "Минуты".into()];
+                for (key, label) in [
+                    ("allowed_to_sell_minutes", "Доступно к продаже"),
+                    ("sold_minutes", "Продано"),
+                    ("used_minutes", "Использовано"),
+                    ("balance", "Баланс минут"),
+                ] {
+                    lines.push(format!("{label}: {}", Self::display_scalar(&stats[key])));
+                }
+                lines.extend(["".into(), "Открытые выплаты".into()]);
+                if let Some(deals) = deals.as_array().filter(|x| !x.is_empty()) {
+                    for deal in deals.iter().take(5) {
+                        lines.push(format!(
+                            "{} · выплата {} · сумма {}",
+                            Self::timestamp(&deal["created_on"]),
+                            Self::display_scalar(&deal["payout"]),
+                            Self::display_scalar(&deal["sum"])
+                        ));
                     }
-                    "usage" => "/accounting/statistics/myserverusageprepared".into(),
-                    _ => "/accounting/prepaid/list_unused_promocodes/false".into(),
-                };
-                let result = client.read(&path, &[], true).await?;
+                } else {
+                    lines.push("Нет открытых выплат.".into());
+                }
+                lines.extend(["".into(), "Последние операции с минутами".into()]);
+                if let Some(rows) = settlements.as_array().filter(|x| !x.is_empty()) {
+                    for row in rows.iter().take(5) {
+                        lines.push(format!(
+                            "{} · {} мин",
+                            Self::timestamp(&row["created_on"]),
+                            row["playtime_msecs"].as_i64().unwrap_or_default() / 60_000
+                        ));
+                    }
+                } else {
+                    lines.push("Операций нет.".into());
+                }
+                lines
+                    .join(
+                        "
+",
+                    )
+                    .into()
+            }
+            "usage" => {
+                let data = client
+                    .read("/accounting/statistics/myserverusageprepared", &[], true)
+                    .await?;
+                let mut lines = vec!["Статистика использования".into(), "".into()];
+                for (key, label) in [
+                    ("todayStat", "Сегодня"),
+                    ("weekStat", "Неделя"),
+                    ("monthStat", "Месяц"),
+                ] {
+                    let total = &data[key]["totalStat"];
+                    lines.push(format!(
+                        "{label}: {} сессий · {} мин",
+                        Self::display_scalar(&total["sessionCount"]),
+                        total["totalMsecs"].as_i64().unwrap_or_default() / 60_000
+                    ));
+                }
+                for (key, title) in [
+                    ("perServerStats", "Топ станций за месяц"),
+                    ("perGameStats", "Топ игр за месяц"),
+                ] {
+                    lines.push(format!(
+                        "
+{title}"
+                    ));
+                    if let Some(items) = data["monthStat"][key].as_object() {
+                        let mut items = items.iter().collect::<Vec<_>>();
+                        items.sort_by_key(|(_, v)| {
+                            std::cmp::Reverse(v["totalMsecs"].as_i64().unwrap_or_default())
+                        });
+                        for (id, row) in items.into_iter().take(5) {
+                            let name = stations
+                                .iter()
+                                .find(|s| &s.uuid == id)
+                                .map(|s| s.name.as_str())
+                                .or(self.catalog.get(id).map(String::as_str))
+                                .unwrap_or(id);
+                            lines.push(format!(
+                                "{} · {} мин",
+                                html(name),
+                                row["totalMsecs"].as_i64().unwrap_or_default() / 60_000
+                            ));
+                        }
+                    }
+                }
+                lines
+                    .join(
+                        "
+",
+                    )
+                    .into()
+            }
+            "promocodes" => {
+                let data = client
+                    .read(
+                        "/accounting/prepaid/list_unused_promocodes/false",
+                        &[],
+                        true,
+                    )
+                    .await?;
                 format!(
-                    "{}\n{}",
-                    match cmd {
-                        "account" => "Баланс минут",
-                        "usage" => "Статистика использования",
-                        _ => "Неактивированные промокоды",
-                    },
-                    Self::account_fields(cmd, &result)
+                    "Неактивированные промокоды
+{}",
+                    Self::account_fields("promocodes", &data)
                 )
                 .into()
             }
-            "disabled" | "games" | "game" | "game_hide" | "game_show" => {
+            "disabled" => {
+                let mut lines = Vec::new();
+                for st in &stations {
+                    let values = client
+                        .read(
+                            &format!("/server-manager/serverproduct/list4edit2/{}", st.uuid),
+                            &[("user_id", owner)],
+                            true,
+                        )
+                        .await?;
+                    let mut problems = values
+                        .as_array()
+                        .context("missing station products")?
+                        .iter()
+                        .filter_map(|row| {
+                            let flags = Self::product_flags(row);
+                            (!flags.is_empty()).then(|| (Self::product_name(row), flags))
+                        })
+                        .collect::<Vec<_>>();
+                    problems.sort_by_key(|(name, _)| name.to_lowercase());
+                    if !problems.is_empty() {
+                        lines.push(format!(
+                            "
+{}",
+                            html(&st.name)
+                        ));
+                        for (name, flags) in problems {
+                            lines.push(format!("{}: {}", html(name), flags.join(", ")));
+                        }
+                    }
+                }
+                if lines.is_empty() {
+                    "Проблемных продуктов нет.".into()
+                } else {
+                    lines
+                        .join(
+                            "
+",
+                        )
+                        .trim()
+                        .to_owned()
+                        .into()
+                }
+            }
+            "game_hide_all" => {
+                let product = id(args)?;
+                let targets =
+                    Self::active_product_stations(client, owner, &stations, product).await?;
+                if targets.is_empty() {
+                    return Ok("Игра не включена ни на одной станции.".into());
+                }
+                let name = self
+                    .catalog
+                    .get(product)
+                    .map(String::as_str)
+                    .unwrap_or(product);
+                let listed = stations
+                    .iter()
+                    .filter(|s| targets.contains(&s.uuid))
+                    .map(|s| html(&s.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let text = format!(
+                    "Скрыть {} на всех указанных станциях?\n{listed}",
+                    html(name)
+                );
+                *pending = Some((
+                    Operation::HideProductEverywhere {
+                        product: product.into(),
+                        targets,
+                    },
+                    text,
+                ));
+                "".into()
+            }
+            "games" | "game" | "game_hide" | "game_show" => {
                 let Some(st) = station else {
                     return Ok(view::NO_SCOPE.into());
                 };
@@ -641,6 +876,13 @@ impl App {
                             )]]
                         })
                         .unwrap_or_default();
+                    let mut rows = rows;
+                    if product.len() <= 58 {
+                        rows.push(vec![button(
+                            "Скрыть на всех станциях",
+                            format!("gt|g={product}"),
+                        )]);
+                    }
                     return Ok(View {
                         text: html(Self::product_name(game)),
                         rows,
@@ -832,7 +1074,8 @@ impl App {
                     },
                     _ => "sessions",
                 };
-                self.exports(client, &stations, owner, kind).await?
+                self.exports(client, &stations, owner, selected, kind)
+                    .await?
             }
             _ => MISSING.into(),
         };
@@ -840,10 +1083,7 @@ impl App {
     }
 
     fn product_id(v: &Value) -> Option<&str> {
-        v["product_id"]
-            .as_str()
-            .or(v["uuid"].as_str())
-            .or(v["product"]["uuid"].as_str())
+        drova_telegram_rust::drova::product_id(v)
     }
     fn product_name(v: &Value) -> &str {
         v["name"]
@@ -857,6 +1097,16 @@ impl App {
         v["enabled"].as_bool().or(v["is_enabled"].as_bool())
     }
 
+    fn display_scalar(v: &Value) -> String {
+        match v {
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => html(&s.chars().take(100).collect::<String>()),
+            _ => "—".into(),
+        }
+    }
+    fn timestamp(v: &Value) -> String {
+        v.as_i64().map(view::stamp).unwrap_or_default()
+    }
     fn account_fields(kind: &str, value: &Value) -> String {
         let keys: &[&str] = match kind {
             "account" => &[
@@ -1058,6 +1308,22 @@ impl App {
                     .await?;
                 "Настройка игры изменена.".into()
             }
+            Operation::HideProductEverywhere { product, targets } => {
+                if Self::active_product_stations(&mut client, &owner, &stations, &product).await?
+                    != targets
+                {
+                    return Ok(STALE.into());
+                }
+                self.save_renewed(chat, &token, &client.token)?;
+                let mut changed = 0usize;
+                for station in &targets {
+                    if client.write_once(reqwest::Method::POST,&format!("/server-manager/serverproduct/set_enabled/{station}/{product}/false"),Some(&json!({}))).await.is_err(){
+                        return Ok(format!("Скрыто на {changed} из {} станций. Следующий запрос не подтверждён. Проверьте текущее состояние перед повтором.",targets.len()).into())
+                    }
+                    changed += 1;
+                }
+                format!("Игра скрыта на {changed} станциях.").into()
+            }
             Operation::Promo { minutes } => {
                 let result = client
                     .write_once(
@@ -1084,6 +1350,7 @@ impl App {
         client: &mut Drova<'_>,
         stations: &[Station],
         owner: &str,
+        selected: Option<&str>,
         kind: &str,
     ) -> Result<Out> {
         let limit = std::env::var("EXPORT_ROW_LIMIT")
@@ -1092,8 +1359,15 @@ impl App {
             .unwrap_or(50_000)
             .clamp(1, 50_000);
         let mut files = vec![];
+        let now = chrono::Utc::now();
+        let timestamp = now.format("%Y%m%d-%H%M%S");
+        let catalog = if self.catalog.is_empty() {
+            Self::products(client).await.unwrap_or_default()
+        } else {
+            self.catalog.clone()
+        };
         if kind == "products" {
-            let mut rows = vec![];
+            let mut cells = Vec::new();
             for st in stations {
                 let products = client
                     .read(
@@ -1103,69 +1377,62 @@ impl App {
                     )
                     .await?;
                 for g in products.as_array().context("invalid product export")? {
-                    if rows.len() >= limit {
+                    if cells.len() >= limit {
                         return Ok("Превышен лимит строк выгрузки.".into());
                     }
-                    rows.push(vec![
-                        st.name.clone(),
-                        Self::product_name(g).into(),
-                        Self::enabled(g).map(|b| b.to_string()).unwrap_or_default(),
-                    ]);
-                }
-            }
-            files.push((
-                "products.xlsx".into(),
-                tokio::task::spawn_blocking(move || {
-                    export::xlsx(&["Станция", "Игра", "Включена"], &rows)
-                })
-                .await??,
-            ));
-        } else {
-            let mut all_sessions = vec![];
-            for st in stations {
-                let list = client
-                    .session_page(owner, Some(&st.uuid), u32::try_from(limit + 1)?)
-                    .await?;
-                if all_sessions.len().saturating_add(list.len()) > limit {
-                    return Ok("Превышен лимит строк выгрузки.".into());
-                }
-                if kind == "csv" {
-                    let rows = export::session_rows(&list, stations, &self.catalog, limit)?;
-                    files.push((
-                        format!("sessions-{}.csv", st.uuid),
-                        export::csv(export::SESSION_HEADERS, &rows)?,
+                    let flags = Self::product_flags(g);
+                    cells.push((
+                        st.uuid.clone(),
+                        Self::product_name(g).to_string(),
+                        if flags.is_empty() {
+                            "Active".into()
+                        } else {
+                            flags.join(", ")
+                        },
                     ));
                 }
-                all_sessions.extend(list);
+            }
+            let stations = stations.to_vec();
+            files.push((
+                format!("drova-products-{timestamp}.xlsx"),
+                tokio::task::spawn_blocking(move || export::products(&stations, &cells)).await??,
+            ));
+        } else {
+            let scope = if kind == "time" { None } else { selected };
+            let sessions = client.session_page_unlimited(owner, scope).await?;
+            if sessions.len() > limit {
+                return Ok("Превышен лимит строк выгрузки.".into());
             }
             if kind == "time" {
-                let mut totals: BTreeMap<(String, String), i64> = BTreeMap::new();
-                let now = chrono::Utc::now().timestamp_millis();
-                for s in all_sessions {
-                    let station_name = stations
-                        .iter()
-                        .find(|st| st.uuid == s.server_id)
-                        .map(|st| st.name.as_str())
-                        .unwrap_or_default();
-                    *totals
-                        .entry((station_name.into(), view::title(&s, &self.catalog).into()))
-                        .or_default() += view::duration(&s, now);
-                }
-                let rows = totals
-                    .into_iter()
-                    .map(|((st, product), secs)| vec![st, product, secs.to_string()])
-                    .collect::<Vec<_>>();
+                let stations = stations.to_vec();
                 files.push((
-                    "product-time.xlsx".into(),
+                    format!("drova-product-time-{timestamp}.xlsx"),
                     tokio::task::spawn_blocking(move || {
-                        export::xlsx(&["Станция", "Игра", "Время (с)"], &rows)
+                        export::product_time(&stations, &sessions, &catalog, now)
                     })
                     .await??,
                 ));
-            } else if kind == "sessions" {
-                let rows = export::session_rows(&all_sessions, stations, &self.catalog, limit)?;
+            } else if kind == "csv" {
+                for st in stations
+                    .iter()
+                    .filter(|s| scope.is_none() || scope == Some(&s.uuid))
+                {
+                    let list = sessions
+                        .iter()
+                        .filter(|s| s.server_id == st.uuid)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let rows = export::session_rows(&list, stations, &catalog, limit, now)?;
+                    let label = export::slug(&st.name);
+                    files.push((
+                        format!("drova-sessions-{label}-{timestamp}.csv"),
+                        export::csv(export::SESSION_HEADERS, &rows)?,
+                    ));
+                }
+            } else {
+                let rows = export::session_rows(&sessions, stations, &catalog, limit, now)?;
                 files.push((
-                    "sessions.xlsx".into(),
+                    format!("drova-sessions-{timestamp}.xlsx"),
                     tokio::task::spawn_blocking(move || {
                         export::xlsx(export::SESSION_HEADERS, &rows)
                     })
@@ -1178,5 +1445,41 @@ impl App {
         } else {
             Out::Files(files)
         })
+    }
+
+    async fn active_product_stations(
+        client: &mut Drova<'_>,
+        owner: &str,
+        stations: &[Station],
+        product: &str,
+    ) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for station in stations {
+            let path = format!("/server-manager/serverproduct/list4edit2/{}", station.uuid);
+            let current = client.read(&path, &[("user_id", owner)], true).await?;
+            if current
+                .as_array()
+                .context("missing station products")?
+                .iter()
+                .find(|g| Self::product_id(g) == Some(product))
+                .and_then(Self::enabled)
+                == Some(true)
+            {
+                ids.push(station.uuid.clone());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    fn product_flags(value: &Value) -> Vec<&'static str> {
+        [
+            ("enabled", "отключен"),
+            ("published", "не опубликован"),
+            ("available", "недоступен"),
+        ]
+        .into_iter()
+        .filter_map(|(key, label)| (value[key].as_bool() == Some(false)).then_some(label))
+        .collect()
     }
 }

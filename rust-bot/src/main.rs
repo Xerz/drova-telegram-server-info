@@ -1,4 +1,5 @@
 mod app;
+mod notices;
 mod telegram;
 
 use anyhow::{Context, Result, bail};
@@ -63,13 +64,34 @@ async fn main() -> Result<()> {
     telegram
         .call("setMyCommands", &json!({"commands":app::commands()}))
         .await?;
-    let mut app = App::new(store, telegram, http, drova_base, username);
+    let test_interval = if matches!(telegram.base.host(), Some(Host::Ipv4(ip)) if ip.is_loopback())
+    {
+        env::var("RUST_PORT_TEST_NOTICE_SECONDS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&s| (1..=60).contains(&s))
+    } else {
+        None
+    };
+    let watcher = notices::Watcher::from_env()?;
+    let mut app = App::new(
+        store,
+        telegram,
+        http,
+        drova_base,
+        username,
+        me["id"].as_i64(),
+        watcher,
+    );
+    let mut notice_timer = tokio::time::interval(Duration::from_secs(test_interval.unwrap_or(60)));
+    notice_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut offset = 0;
     loop {
         let request = json!({"offset":offset,"timeout":25,
             "allowed_updates":["message","callback_query"]});
         let batch = tokio::select! {
             _=tokio::signal::ctrl_c()=>return Ok(()),
+            _=notice_timer.tick()=>{if app.poll_notices().await.is_err(){eprintln!("notice worker failed")}; continue;},
             result=app.telegram.call("getUpdates",&request)=>result,
         };
         match batch {

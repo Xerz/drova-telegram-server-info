@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 chrono = "0.4"
+chrono-tz = "0.10"
 csv = "1"
 dotenvy = "0.15"
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }

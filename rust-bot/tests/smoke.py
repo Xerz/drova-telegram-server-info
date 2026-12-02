@@ -18,21 +18,27 @@ def command(number, text, actor=OWNER):
     return {"update_id": number, "message": {"message_id": number,
         "chat": {"id": actor, "type": "private"}, "from": {"id": actor}, "text": text}}
 
-def callback(number, value):
+def callback(number, value, actor=OWNER):
     return {"update_id": number, "callback_query": {"id": str(number), "data": value,
-        "from": {"id": OWNER}, "message": {"message_id": 4,
+        "from": {"id": actor}, "message": {"message_id": 4,
         "chat": {"id": OWNER, "type": "private"}}}}
 
 UPDATE_BATCH = [
     command(1, "/start"), command(2, "/token synthetic-only"),
     command(3, "/limit 9"), command(4, "/station"), callback(5, "ss|s=foreign"),
     callback(6, "ss|s=" + STATION), command(7, "/sessions"),
-    command(8, "/export_sessions_csv"), command(9, "/logout"),
-    command(10, "/start", 101),
+    command(8, "/export_sessions_csv"), command(9, "/desktop_on"),
 ]
 traffic = []
 messages = []
 complete = threading.Event()
+state = {"allow_desktop": False, "mutations": 0}
+def confirmation():
+    return next(b["callback_data"]
+        for name, body in reversed(messages) if name in {"sendMessage","editMessageText"}
+        for row in body.get("reply_markup",{}).get("inline_keyboard",[]) for b in row
+        if b["callback_data"].startswith("ry|"))
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
@@ -51,8 +57,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.headers.get("X-Auth-Token")))
         doc = {
             "/accounting/myaccount": {"uuid":"fake-merchant"},
-            "/server-manager/servers": [{"uuid": STATION, "name": "Игровая <1>", "status": "ONLINE", "published": True}],
-            "/product-manager/product/listfull2": [{"uuid":"p1","title":"Game"}],
+            "/server-manager/servers": [{"uuid": STATION, "name": "Игровая <1>", "state": "ONLINE", "published": True, "allow_desktop":state["allow_desktop"]}],
+            "/product-manager/product/listfull2": [{"productId":"p1","title":"Game"}],
             "/session-manager/sessions": {"sessions":[{"uuid":"s1","server_id":STATION,
                 "created_on":1779102000000,"finished_on":1779102600000,"product_id":"p1"}]},
         }
@@ -64,6 +70,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         action = self.path.rsplit("/", 1)[-1]
         data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         result = True
+        if self.path == f"/server-manager/servers/{STATION}/set_allow_desktop/true":
+            assert self.headers["X-Auth-Token"] == "synthetic-only"
+            state["mutations"] += 1
+            state["allow_desktop"] = True
+            return self.send_json({})
         if action == "sendDocument":
             messages.append((action, data))
         else:
@@ -71,7 +82,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if action == "getMe":
                 result = {"username":"SampleBot"}
             elif action == "getUpdates":
-                result = UPDATE_BATCH if body["offset"] == 0 else []
+                offset=body["offset"]
+                if offset == 0:
+                    result = UPDATE_BATCH
+                elif offset == 10:
+                    state["allow_desktop"] = True
+                    result = [callback(10,confirmation()), command(11,"/desktop_off")]
+                elif offset == 12:
+                    state["allow_desktop"] = False
+                    result = [callback(12,confirmation()), command(13,"/desktop_on")]
+                elif offset == 14:
+                    ticket = confirmation()
+                    result = [callback(14,ticket,101), callback(15,ticket), callback(16,ticket),
+                              command(17,"/logout"), command(18,"/start",101)]
+                else:
+                    result = []
                 if not result:
                     complete.set()
                     time.sleep(.1)
@@ -102,6 +127,9 @@ with tempfile.TemporaryDirectory() as root:
             assert any("Последние 9 сессий" in x and "Game" in x for x in texts), texts
             assert any(name == "sendDocument" and b".csv" in doc for name, doc in messages)
             assert any("Токен и настройки чата удалены" in x for x in texts), texts
+            assert sum("Состояние уже изменилось" in x for x in texts) == 2, texts
+            assert sum("Состояние станции обновлено" in x for x in texts) == 1, texts
+            assert state["mutations"] == 1, state
             assert ("/session-manager/sessions", {"server_id":STATION,"limit":"9"}, "synthetic-only") in traffic
             assert all("foreign" not in repr(x) for x in traffic)
             assert b"synthetic-only" not in pathlib.Path(root,"data/fresh.sqlite3").read_bytes()

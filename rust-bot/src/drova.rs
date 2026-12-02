@@ -12,15 +12,26 @@ pub struct Session {
     pub finished_on: Option<i64>,
     pub product_id: Option<String>,
     pub client_id: Option<String>,
+    pub merchant_id: Option<String>,
+    pub creator_ip: Option<String>,
     pub billing_type: Option<String>,
     pub status: Option<String>,
     pub score_text: Option<String>,
+    #[serde(default, deserialize_with = "valid_score")]
+    pub score: Option<u32>,
 }
+fn valid_score<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Ok(Value::deserialize(d)?
+        .as_u64()
+        .filter(|n| (1..=5).contains(n))
+        .map(|n| n as u32))
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Station {
     pub uuid: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, alias = "state")]
     pub status: String,
     pub published: Option<bool>,
     pub allow_desktop: Option<bool>,
@@ -189,6 +200,30 @@ impl Drova<'_> {
                 true,
             )
             .await?,
+        )?;
+        rows.sort_by(|a, b| b.created_on.cmp(&a.created_on));
+        Ok(rows)
+    }
+}
+
+pub fn product_id(value: &Value) -> Option<&str> {
+    value["productId"]
+        .as_str()
+        .or(value["product_id"].as_str())
+        .or(value["uuid"].as_str())
+        .or(value["product"]["uuid"].as_str())
+}
+
+impl Drova<'_> {
+    pub async fn session_page_unlimited(
+        &mut self,
+        owner: &str,
+        station: Option<&str>,
+    ) -> Result<Vec<Session>> {
+        let scope = station.map_or(("merchant_id", owner), |id| ("server_id", id));
+        let mut rows = sessions(
+            self.read("/session-manager/sessions", &[scope], true)
+                .await?,
         )?;
         rows.sort_by(|a, b| b.created_on.cmp(&a.created_on));
         Ok(rows)

@@ -105,7 +105,11 @@ pub fn picker(stations: &[Station], page: usize, management: bool, for_sessions:
 }
 pub fn stamp(ms: i64) -> String {
     DateTime::from_timestamp_millis(ms)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+        .map(|dt| {
+            dt.with_timezone(&timezone())
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 pub fn duration(s: &Session, now: i64) -> i64 {
@@ -214,4 +218,11 @@ pub fn mask(s: &str) -> String {
         .rev()
         .collect::<String>();
     format!("…{tail}")
+}
+
+pub fn timezone() -> chrono_tz::Tz {
+    std::env::var("TZ")
+        .ok()
+        .and_then(|tz| tz.parse().ok())
+        .unwrap_or(chrono_tz::Asia::Yekaterinburg)
 }

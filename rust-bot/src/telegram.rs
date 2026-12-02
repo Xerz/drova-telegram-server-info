@@ -55,7 +55,37 @@ impl Telegram {
         Self::result(r).await
     }
     pub async fn show(&self, chat: i64, message: Option<i64>, view: View) -> Result<()> {
-        let mut p = json!({"chat_id":chat,"text":view.text,"parse_mode":"HTML","reply_markup":view.keyboard(),
+        let keyboard = view.keyboard();
+        // Telegram limits text length. Long diagnostic/report replies are split as plain text
+        // so an HTML element cannot be broken between messages.
+        if view.text.encode_utf16().count() > 3900 {
+            let plain = plain_text(&view.text);
+            let mut chunks = Vec::new();
+            let mut line = String::new();
+            let mut length = 0;
+            for c in plain.chars() {
+                if length + c.len_utf16() > 3800 {
+                    chunks.push(std::mem::take(&mut line));
+                    length = 0;
+                }
+                line.push(c);
+                length += c.len_utf16();
+            }
+            if !line.is_empty() {
+                chunks.push(line);
+            }
+            let n = chunks.len();
+            for (i, text) in chunks.into_iter().enumerate() {
+                let mut p =
+                    json!({"chat_id":chat,"text":text,"link_preview_options":{"is_disabled":true}});
+                if i + 1 == n {
+                    p["reply_markup"] = keyboard.clone();
+                }
+                self.call("sendMessage", &p).await?;
+            }
+            return Ok(());
+        }
+        let mut p = json!({"chat_id":chat,"text":view.text,"parse_mode":"HTML","reply_markup":keyboard,
             "link_preview_options":{"is_disabled":true}});
         if let Some(id) = message {
             p["message_id"] = id.into();
@@ -84,4 +114,23 @@ impl Telegram {
         Self::result(r).await?;
         Ok(())
     }
+}
+
+fn plain_text(source: &str) -> String {
+    let mut result = String::new();
+    let mut rest = source;
+    while let Some((before, after)) = rest.split_once('<') {
+        result.push_str(before);
+        if let Some((_, tail)) = after.split_once('>') {
+            rest = tail;
+        } else {
+            rest = after;
+            break;
+        }
+    }
+    result.push_str(rest);
+    result
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
