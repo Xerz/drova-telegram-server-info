@@ -54,6 +54,17 @@ impl Telegram {
             .map_err(|_| anyhow::anyhow!("Telegram transport unavailable"))?;
         Self::result(r).await
     }
+    pub async fn send_html(&self, chat: i64, text: &str) -> Result<()> {
+        self.call(
+            "sendMessage",
+            &json!({
+                "chat_id":chat, "text":text, "parse_mode":"HTML",
+                "link_preview_options":{"is_disabled":true}
+            }),
+        )
+        .await?;
+        Ok(())
+    }
     pub async fn show(&self, chat: i64, message: Option<i64>, view: View) -> Result<()> {
         let keyboard = view.keyboard();
         // Telegram limits text length. Long diagnostic/report replies are split as plain text

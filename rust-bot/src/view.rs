@@ -104,9 +104,12 @@ pub fn picker(stations: &[Station], page: usize, management: bool, for_sessions:
     }
 }
 pub fn stamp(ms: i64) -> String {
+    stamp_in(ms, timezone())
+}
+pub fn stamp_in(ms: i64, timezone: chrono_tz::Tz) -> String {
     DateTime::from_timestamp_millis(ms)
         .map(|dt| {
-            dt.with_timezone(&timezone())
+            dt.with_timezone(&timezone)
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         })
@@ -135,6 +138,7 @@ pub fn lines_for_sessions(
     selected: Option<&str>,
     page: usize,
     short: bool,
+    timezone: chrono_tz::Tz,
 ) -> View {
     let now = Utc::now().timestamp_millis();
     let filtered: Vec<_> = items
@@ -168,7 +172,7 @@ pub fn lines_for_sessions(
             html(title(s, catalog)),
             html(name),
             html(&masked),
-            stamp(s.created_on),
+            stamp_in(s.created_on, timezone),
             duration(s, now) / 60
         ));
         if let Some(feedback) = s.score_text.as_deref().filter(|x| !x.is_empty()) {

@@ -40,17 +40,14 @@ pub fn session_rows(
     catalog: &Catalog,
     limit: usize,
     now: DateTime<Utc>,
+    timezone: chrono_tz::Tz,
 ) -> Result<Vec<Vec<String>>> {
     if sessions.len() > limit {
         bail!("export row limit exceeded");
     }
     let fmt = |ms: Option<i64>, format: &str| {
         ms.and_then(DateTime::from_timestamp_millis)
-            .map(|dt| {
-                dt.with_timezone(&crate::view::timezone())
-                    .format(format)
-                    .to_string()
-            })
+            .map(|dt| dt.with_timezone(&timezone).format(format).to_string())
             .unwrap_or_default()
     };
     Ok(sessions
@@ -87,7 +84,7 @@ pub fn session_rows(
                 s.product_id.clone().unwrap_or_default(),
                 s.created_on.to_string(),
                 s.finished_on.map(|v| v.to_string()).unwrap_or_default(),
-                String::new(),
+                s.score.map(|v| v.to_string()).unwrap_or_default(),
                 String::new(),
                 s.score_text.clone().unwrap_or_default(),
                 String::new(),
@@ -237,7 +234,17 @@ pub fn product_time(
             let column = rust_xlsxwriter::utility::column_number_to_name(total_col - 1);
             format!("=SUM(B{}:{column}{})", rid + 1, rid + 1)
         };
-        sheet.write_formula_with_format(rid, total_col, Formula::new(formula), &hh)?;
+        let seconds = stations
+            .iter()
+            .map(|st| *values.get(st.uuid.as_str()).unwrap_or(&0))
+            .sum::<i64>();
+        let cached_total = (seconds as f64 / 86400.0).to_string();
+        sheet.write_formula_with_format(
+            rid,
+            total_col,
+            Formula::new(formula).set_result(cached_total),
+            &hh,
+        )?;
     }
     Ok(wb.save_to_buffer()?)
 }

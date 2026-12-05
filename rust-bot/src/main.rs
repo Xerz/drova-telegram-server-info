@@ -40,6 +40,9 @@ fn endpoint(name: &str, default: &str) -> Result<Url> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if drova_telegram_rust::migration::cli()? {
+        return Ok(());
+    }
     // Only read .env in this crate's current working directory, never search parent paths.
     if Path::new(".env").exists() {
         dotenvy::from_path(".env").map_err(|_| anyhow::anyhow!("could not read .env"))?;
@@ -48,14 +51,31 @@ async fn main() -> Result<()> {
     let drova_base = endpoint("DROVA_BASE_URL", "https://services.drova.io")?;
     let token = required("TELEGRAM_BOT_TOKEN")?;
     let key = required("BOT_SECRET_KEY")?;
+    let watcher = notices::Watcher::from_env()?;
     let sqlite = env::var("RUST_BOT_DB").unwrap_or_else(|_| "data/drova-rust.sqlite3".into());
-    let store = Store::open(Path::new(&sqlite), &key)?;
+    let store = if env::var("RUST_BOT_REQUIRE_MIGRATED").as_deref() == Ok("1") {
+        Store::open_migrated(Path::new(&sqlite), &key)?
+    } else {
+        Store::open(Path::new(&sqlite), &key)?
+    };
     let http = Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(40))
         .redirect(redirect::Policy::none())
         .build()?;
     let telegram = Telegram::new(telegram_base, http.clone(), token)?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let shutdown = async {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map_err(Into::into),
+            _ = terminate.recv() => Ok(()),
+        }
+    };
+    #[cfg(not(unix))]
+    let shutdown = async { tokio::signal::ctrl_c().await.map_err(Into::into) };
+    tokio::pin!(shutdown);
     let me = telegram.call("getMe", &json!({})).await?;
     let username = me["username"]
         .as_str()
@@ -73,7 +93,6 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let watcher = notices::Watcher::from_env()?;
     let mut app = App::new(
         store,
         telegram,
@@ -88,15 +107,22 @@ async fn main() -> Result<()> {
     let mut offset = 0;
     loop {
         let request = json!({"offset":offset,"timeout":25,
-            "allowed_updates":["message","callback_query"]});
+            "allowed_updates":["message","callback_query","my_chat_member"]});
         let batch = tokio::select! {
-            _=tokio::signal::ctrl_c()=>return Ok(()),
+            biased;
+            result=&mut shutdown=>return result,
             _=notice_timer.tick()=>{if app.poll_notices().await.is_err(){eprintln!("notice worker failed")}; continue;},
             result=app.telegram.call("getUpdates",&request)=>result,
         };
         match batch {
             Ok(batch) if batch.is_array() => {
                 for item in batch.as_array().unwrap() {
+                    // Drain the current handler, but do not start another update once stopped.
+                    tokio::select! {
+                        biased;
+                        result = &mut shutdown => return result,
+                        _ = std::future::ready(()) => {}
+                    }
                     let Some(id) = item["update_id"].as_i64() else {
                         continue;
                     };
@@ -112,7 +138,10 @@ async fn main() -> Result<()> {
             }
             _ => {
                 eprintln!("Telegram polling failed; retrying");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    result = &mut shutdown => return result,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
             }
         }
     }

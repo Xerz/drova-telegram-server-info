@@ -19,3 +19,6 @@ specs/v2/fixtures/api/raw
 
 *.csv
 *.xlsx
+
+rust-bot/target
+rust-watcher/target

@@ -1,5 +1,6 @@
 pub mod drova;
 pub mod export;
+pub mod migration;
 pub mod store;
 pub mod view;
 

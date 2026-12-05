@@ -14,37 +14,37 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("game_updates", "Обновления игр"),
-    ("feedback_notifications", "Уведомления об отзывах"),
-    ("start", "Подключение и состояние бота"),
+    ("sessions", "Последние сессии"),
+    ("current", "Текущее состояние станций"),
+    ("account_menu", "Меню аккаунта"),
+    ("usage", "Статистика использования"),
     ("help", "Справка по командам"),
+    ("start", "Подключение и состояние бота"),
     ("token", "Подключить Drova proxy token"),
     ("logout", "Удалить токен и настройки"),
     ("station", "Выбрать станцию"),
     ("station_all", "Выбрать все станции"),
     ("station_manage", "Меню управления станцией"),
     ("limit", "Настроить лимит сессий"),
-    ("sessions", "Последние сессии"),
     ("sessions_short", "Сессии дольше 5 минут"),
-    ("current", "Текущее состояние станций"),
-    ("stations", "Станции и эндпоинты"),
-    ("account_menu", "Меню аккаунта"),
     ("account", "Баланс минут и выплаты"),
-    ("usage", "Статистика использования"),
-    ("promocodes", "Неактивированные промокоды"),
-    ("promocode", "Выпустить prepaid-промокод"),
     ("disabled", "Проблемы с продуктами"),
+    ("stations", "Станции и эндпоинты"),
     ("games", "Выбрать игру на станции"),
-    ("server_source", "Исходник описания станции"),
-    ("server_description", "Обновить описание станции"),
     ("desktop_on", "Включить полный доступ"),
     ("desktop_off", "Выключить полный доступ"),
     ("updates_on", "Включить обновления"),
     ("updates_off", "Выключить обновления"),
+    ("server_source", "Исходник описания станции"),
+    ("server_description", "Обновить описание станции"),
+    ("promocode", "Выпустить prepaid-промокод"),
+    ("promocodes", "Неактивированные промокоды"),
     ("export_sessions", "Сессии одним XLSX"),
     ("export_sessions_csv", "Сессии CSV по станциям"),
     ("export_products", "Матрица продуктов XLSX"),
     ("export_product_time", "Время по продуктам XLSX"),
+    ("game_updates", "Обновления игр в Steam"),
+    ("feedback_notifications", "Уведомления об отзывах"),
 ];
 
 pub fn commands() -> Vec<Value> {
@@ -58,6 +58,14 @@ const STALE: &str = "Состояние уже изменилось. Обнов�
 const MISSING: &str = "Команда не найдена. Используйте /help.";
 const UNAUTHORIZED: &str = "Токен недействителен. Подключите новый через /token.";
 
+fn feedback_mode(values: &BTreeMap<&str, &str>) -> Option<&'static str> {
+    match (values.get("c"), values.get("m")) {
+        (Some(&"on"), None) | (None, Some(&"1")) => Some("on"),
+        (Some(&"off"), None) | (None, Some(&"0")) => Some("off"),
+        _ => None,
+    }
+}
+
 pub struct App {
     pub(crate) store: Store,
     pub telegram: Telegram,
@@ -67,6 +75,7 @@ pub struct App {
     pub(crate) bot_id: Option<i64>,
     pub(crate) watcher: Option<Watcher>,
     pending: HashMap<u64, Pending>,
+    channel_drafts: HashMap<i64, ChannelDraft>,
     counter: u64,
     catalog: Catalog,
 }
@@ -101,7 +110,16 @@ struct Pending {
     created: Instant,
     operation: Operation,
 }
+struct ChannelDraft {
+    started: Instant,
+    request_id: i32,
+    owner: String,
+    base_revision: Option<String>,
+    candidate: Option<i64>,
+    nonce: String,
+}
 enum Out {
+    Silent,
     Text(View),
     Files(Vec<(String, Vec<u8>)>),
 }
@@ -140,11 +158,31 @@ impl App {
             bot_id,
             watcher,
             pending: HashMap::new(),
+            channel_drafts: HashMap::new(),
             counter: chrono::Utc::now().timestamp_micros() as u64,
             catalog: Catalog::new(),
         }
     }
     pub async fn update(&mut self, update: &Value) -> Result<()> {
+        if let Some(change) = update.get("my_chat_member") {
+            if let Some(chat) = change["chat"]["id"].as_i64().filter(|id| *id < 0) {
+                let member = &change["new_chat_member"];
+                let status = member["status"].as_str();
+                if change["chat"]["type"] == "channel"
+                    && member["user"]["id"]
+                        .as_i64()
+                        .is_some_and(|id| Some(id) == self.bot_id)
+                    && matches!(
+                        status,
+                        Some("administrator" | "member" | "restricted" | "left" | "kicked")
+                    )
+                    && !(status == Some("administrator") && member["can_post_messages"] == true)
+                {
+                    self.store.suspend_channel_target(chat)?;
+                }
+            }
+            return Ok(());
+        }
         let (message, callback) = if let Some(c) = update.get("callback_query") {
             (&c["message"], Some(c))
         } else {
@@ -157,6 +195,8 @@ impl App {
             return Ok(());
         };
         let edit = callback.and_then(|_| message["message_id"].as_i64());
+        self.channel_drafts
+            .retain(|_, draft| draft.started.elapsed() < Duration::from_secs(600));
         let reply = if let Some(callback) = callback {
             if callback["from"]["id"].as_i64() != Some(chat) {
                 return Ok(());
@@ -172,6 +212,9 @@ impl App {
         } else {
             if message["from"]["id"].as_i64() != Some(chat) {
                 return Ok(());
+            }
+            if let Some(reply) = self.channel_input(chat, message).await? {
+                return self.deliver(chat, None, reply).await;
             }
             let Some(text) = message["text"].as_str() else {
                 return Ok(());
@@ -205,7 +248,12 @@ impl App {
                 view::UNAVAILABLE.into()
             }
         });
+        self.deliver(chat, edit, output).await
+    }
+
+    async fn deliver(&self, chat: i64, edit: Option<i64>, output: Out) -> Result<()> {
         match output {
+            Out::Silent => Ok(()),
             Out::Text(v) => self.telegram.show(chat, edit, v).await,
             Out::Files(files) => {
                 for (name, bytes) in files {
@@ -236,28 +284,81 @@ impl App {
             .unwrap_or_default();
         let station = values.get("s").copied().unwrap_or_default();
         let (cmd, arg) = match act {
-            "fm" => (
-                "feedback_personal_mode",
-                if values.get("m") == Some(&"1") {
-                    "on"
-                } else {
-                    "off"
-                },
-            ),
+            "fm" => {
+                let Some(mode) = feedback_mode(&values) else {
+                    return Ok(EXPIRED.into());
+                };
+                ("feedback_personal_mode", mode)
+            }
             "fc" | "fcr" => ("feedback_channel", ""),
-            "fcm" => (
-                "feedback_channel_mode",
-                if values.get("m") == Some(&"1") {
-                    "on"
+            "fcb" if values.is_empty() => return self.begin_channel(chat).await,
+            "fcc" => return self.confirm_channel(chat, values.get("d").copied()).await,
+            "fcx" => {
+                let Some(nonce) = values.get("d").copied() else {
+                    return Ok(STALE.into());
+                };
+                if !self
+                    .valid_channel_draft(chat)?
+                    .is_some_and(|draft| draft.nonce == nonce)
+                {
+                    return Ok(STALE.into());
+                }
+                return self.cancel_channel(chat).await;
+            }
+            "fcm" | "fcd" => {
+                let revision = values.get("d").copied().filter(|s| !s.is_empty());
+                let current = self.store.notice(chat, "channel")?;
+                if revision.is_none()
+                    || current.as_ref().and_then(|c| c.revision.as_deref()) != revision
+                {
+                    return Ok(STALE.into());
+                }
+                if act == "fcd" {
+                    ("feedback_disconnect", "")
                 } else {
-                    "off"
-                },
-            ),
-            "fcd" => ("feedback_disconnect", ""),
+                    let Some(mode) = feedback_mode(&values) else {
+                        return Ok(EXPIRED.into());
+                    };
+                    ("feedback_channel_mode", mode)
+                }
+            }
             "un" | "up" => ("game_updates", ""),
-            "um" => ("game_mode", values.get("m").copied().unwrap_or_default()),
-            "ua" => ("game_add", values.get("g").copied().unwrap_or_default()),
-            "ur" => ("game_remove", values.get("g").copied().unwrap_or_default()),
+            "um" => match (values.get("c"), values.get("m")) {
+                (Some(&mode), None) | (None, Some(&mode))
+                    if matches!(mode, "off" | "all" | "all_supported" | "selected") =>
+                {
+                    ("game_mode", mode)
+                }
+                _ => return Ok(EXPIRED.into()),
+            },
+            "ua" | "ur" => {
+                let Some(game) = values.get("g").copied().filter(|s| !s.is_empty()) else {
+                    return Ok(EXPIRED.into());
+                };
+                if game.bytes().all(|c| c.is_ascii_digit()) {
+                    let id = format!("steam:{game}");
+                    return self
+                        .handle(
+                            chat,
+                            if act == "ua" {
+                                "game_add"
+                            } else {
+                                "game_remove"
+                            },
+                            &id,
+                            page,
+                        )
+                        .await;
+                }
+                (
+                    if act == "ua" {
+                        "game_add"
+                    } else {
+                        "game_remove"
+                    },
+                    game,
+                )
+            }
             "sa" => ("station_all", ""),
             "ss" => ("select", station),
             "sp" => ("station", ""),
@@ -283,18 +384,19 @@ impl App {
                 "game_hide_all",
                 values.get("g").copied().unwrap_or_default(),
             ),
-            "rp" => (
-                "publish_choice",
-                values.get("e").copied().unwrap_or_default(),
-            ),
-            "rd" => (
-                "desktop_choice",
-                values.get("e").copied().unwrap_or_default(),
-            ),
-            "ru" => (
-                "updates_choice",
-                values.get("e").copied().unwrap_or_default(),
-            ),
+            "rp" | "rd" | "ru" => {
+                if id(station).is_err()
+                    || self.store.profile(chat)?.station.as_deref() != Some(station)
+                {
+                    return Ok(STALE.into());
+                }
+                let cmd = match act {
+                    "rp" => "publish_choice",
+                    "rd" => "desktop_choice",
+                    _ => "updates_choice",
+                };
+                (cmd, values.get("e").copied().unwrap_or_default())
+            }
             "ry" | "rn" => {
                 let Some(seq) = values.get("d").and_then(|d| d.parse::<u64>().ok()) else {
                     return Ok(EXPIRED.into());
@@ -305,6 +407,174 @@ impl App {
         };
         self.handle(chat, cmd, arg, page).await
     }
+    fn valid_channel_draft(&self, chat: i64) -> Result<Option<&ChannelDraft>> {
+        let Some(draft) = self.channel_drafts.get(&chat) else {
+            return Ok(None);
+        };
+        let profile = self.store.profile(chat)?;
+        let revision = self
+            .store
+            .notice(chat, "channel")?
+            .and_then(|notice| notice.revision);
+        Ok((draft.started.elapsed() < Duration::from_secs(600)
+            && draft.base_revision == revision
+            && profile.token.is_some()
+            && profile.owner.as_deref() == Some(draft.owner.as_str()))
+        .then_some(draft))
+    }
+
+    async fn begin_channel(&mut self, chat: i64) -> Result<Out> {
+        let profile = self.store.profile(chat)?;
+        let Some(owner) = profile
+            .owner
+            .filter(|_| profile.token.is_some() && chat > 0)
+        else {
+            return Ok(view::NOT_CONNECTED.into());
+        };
+        let revision = self
+            .store
+            .notice(chat, "channel")?
+            .and_then(|notice| notice.revision);
+        self.counter = self.counter.wrapping_add(1);
+        let request_id = (self.counter & i32::MAX as u64) as i32;
+        let rights = json!({
+            "is_anonymous": false, "can_manage_chat": true, "can_delete_messages": false,
+            "can_manage_video_chats": false, "can_restrict_members": false,
+            "can_promote_members": false, "can_change_info": false, "can_invite_users": false,
+            "can_post_messages": true, "can_post_stories": false,
+            "can_edit_stories": false, "can_delete_stories": false
+        });
+        self.telegram.call("sendMessage", &json!({
+            "chat_id":chat, "parse_mode":"HTML",
+            "text":"<b>Подключение канала отзывов</b>\n\nНажмите «Выбрать канал» или перешлите сообщение из канала. Боту потребуется право публикации. После выбора покажу предпросмотр; пока в канал ничего не отправляется.",
+            "reply_markup": {"keyboard":[
+                [{"text":"Выбрать канал","request_chat":{"request_id":request_id,"chat_is_channel":true,
+                    "user_administrator_rights":rights,"bot_administrator_rights":rights,"request_title":true}}],
+                [{"text":"Отмена"}]],"resize_keyboard":true,"one_time_keyboard":true}
+        })).await?;
+        self.channel_drafts.insert(
+            chat,
+            ChannelDraft {
+                started: Instant::now(),
+                request_id,
+                owner,
+                base_revision: revision,
+                candidate: None,
+                nonce: String::new(),
+            },
+        );
+        Ok(Out::Silent)
+    }
+
+    async fn clear_channel_picker(&self, chat: i64) -> Result<()> {
+        self.telegram
+            .call(
+                "sendMessage",
+                &json!({
+                    "chat_id": chat, "text": "Выбор канала завершён.",
+                    "reply_markup": {"remove_keyboard":true}
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_channel(&mut self, chat: i64) -> Result<Out> {
+        self.channel_drafts.remove(&chat);
+        let _ = self.clear_channel_picker(chat).await;
+        Ok(self
+            .notice_command(chat, "feedback_notifications", "", 0)
+            .await?
+            .into())
+    }
+
+    async fn channel_input(&mut self, chat: i64, message: &Value) -> Result<Option<Out>> {
+        let shared = message.get("chat_shared");
+        let forwarded = message
+            .get("forward_origin")
+            .filter(|origin| origin["type"] == "channel");
+        if shared.is_none() && forwarded.is_none() {
+            if !self.channel_drafts.contains_key(&chat) {
+                return Ok(None);
+            }
+            if message["text"] == "Отмена" {
+                return Ok(Some(self.cancel_channel(chat).await?));
+            }
+            return Ok(None);
+        }
+        let Some(draft) = self.valid_channel_draft(chat)? else {
+            return Ok(Some(STALE.into()));
+        };
+        let target = if let Some(shared) = shared {
+            if shared["request_id"].as_i64() != Some(i64::from(draft.request_id)) {
+                return Ok(Some(STALE.into()));
+            }
+            shared["chat_id"].as_i64()
+        } else {
+            forwarded.and_then(|origin| origin["chat"]["id"].as_i64())
+        };
+        let Some(target) = target.filter(|id| *id < 0) else {
+            return Ok(Some(STALE.into()));
+        };
+        let Some(title) = self.checked_channel(chat, target).await else {
+            return Ok(Some(
+                "Не удалось проверить канал. Вы и бот должны иметь право публикации.".into(),
+            ));
+        };
+        if !self.store.channel_available(chat, target)? {
+            return Ok(Some(
+                "Этот канал уже подключён к другому профилю мерчанта.".into(),
+            ));
+        }
+        let draft = self
+            .channel_drafts
+            .get_mut(&chat)
+            .context("missing channel draft")?;
+        draft.candidate = Some(target);
+        draft.nonce = fernet::Fernet::generate_key()[..16].to_owned();
+        let nonce = draft.nonce.clone();
+        let _ = self.clear_channel_picker(chat).await;
+        let title = html(&title.chars().take(255).collect::<String>());
+        Ok(Some(View {
+            text: format!("<b>Подключение канала отзывов</b>\n{title}\n\nПример: ⭐⭐⭐⭐☆\nХорошая сессия\n\nПосле включения будут публиковаться только новые отзывы."),
+            rows:vec![
+                vec![button("Включить публикацию", format!("fcc|d={nonce}"))],
+                vec![button("Выбрать другой", "fcb")],
+                vec![button("Отмена", format!("fcx|d={nonce}"))],
+            ],
+        }.into()))
+    }
+
+    async fn confirm_channel(&mut self, chat: i64, nonce: Option<&str>) -> Result<Out> {
+        let Some(target) = self
+            .valid_channel_draft(chat)?
+            .filter(|draft| nonce == Some(draft.nonce.as_str()) && !draft.nonce.is_empty())
+            .and_then(|draft| draft.candidate)
+        else {
+            return Ok(STALE.into());
+        };
+        if self.checked_channel(chat, target).await.is_none() {
+            return Ok(
+                "Не удалось проверить канал. Вы и бот должны иметь право публикации.".into(),
+            );
+        }
+        if !self
+            .valid_channel_draft(chat)?
+            .is_some_and(|draft| Some(draft.nonce.as_str()) == nonce)
+        {
+            return Ok(STALE.into());
+        }
+        if !self.store.channel_available(chat, target)? {
+            return Ok("Этот канал уже подключён к другому профилю мерчанта.".into());
+        }
+        self.store.set_notice(chat, "channel", target, "all")?;
+        self.channel_drafts.remove(&chat);
+        Ok(self
+            .notice_command(chat, "feedback_notifications", "", 0)
+            .await?
+            .into())
+    }
+
     pub(crate) fn drova(&self, token: &str) -> Drova<'_> {
         Drova {
             base: &self.base,
@@ -318,7 +588,7 @@ impl App {
         }
         Ok(())
     }
-    async fn products(client: &mut Drova<'_>) -> Result<Catalog> {
+    pub(crate) async fn products(client: &mut Drova<'_>) -> Result<Catalog> {
         let products = client
             .read("/product-manager/product/listfull2", &[], false)
             .await?;
@@ -365,6 +635,7 @@ impl App {
             "logout" | "removeToken" => {
                 self.store.logout(chat)?;
                 self.pending.retain(|_, p| p.chat != chat);
+                self.channel_drafts.remove(&chat);
                 return Ok("Токен и настройки чата удалены.".into());
             }
             "limit" => {
@@ -388,6 +659,7 @@ impl App {
                 self.store.connect(chat, &owner, &client.token)?;
                 self.catalog = catalog;
                 self.pending.retain(|_, p| p.chat != chat);
+                self.channel_drafts.remove(&chat);
                 return Ok(view::start(&stations, None, self.store.profile(chat)?.limit).into());
             }
             _ => {}
@@ -473,6 +745,11 @@ impl App {
             return Ok(view::NO_STATION.into());
         }
         let selected = station.map(|s| s.uuid.as_str());
+        let timezone = profile
+            .timezone
+            .as_deref()
+            .and_then(|tz| tz.parse().ok())
+            .unwrap_or_else(view::timezone);
         let open = match cmd {
             "start" => view::start(&stations, selected, profile.limit).into(),
             "station" if args != "all" => view::picker(&stations, page, false, false).into(),
@@ -488,6 +765,7 @@ impl App {
                         None,
                         0,
                         false,
+                        timezone,
                     )
                     .into()
                 } else {
@@ -514,6 +792,7 @@ impl App {
                         Some(&st.uuid),
                         0,
                         false,
+                        timezone,
                     )
                     .into()
                 } else {
@@ -536,6 +815,7 @@ impl App {
                     selected,
                     page,
                     cmd == "sessions_short" || args == "short",
+                    timezone,
                 )
                 .into()
             }
@@ -550,7 +830,7 @@ impl App {
                                 format!(
                                     "<b>{}</b> · {} · {} мин",
                                     html(view::title(r, &self.catalog)),
-                                    view::stamp(r.created_on),
+                                    view::stamp_in(r.created_on, timezone),
                                     view::duration(r, chrono::Utc::now().timestamp_millis()) / 60
                                 )
                             })
@@ -1074,7 +1354,7 @@ impl App {
                     },
                     _ => "sessions",
                 };
-                self.exports(client, &stations, owner, selected, kind)
+                self.exports(client, &stations, owner, selected, kind, timezone)
                     .await?
             }
             _ => MISSING.into(),
@@ -1157,15 +1437,15 @@ impl App {
             rows: vec![
                 vec![button(
                     "Публикация",
-                    format!("rp|e={}", onoff(st.published)),
+                    format!("rp|s={}|e={}", st.uuid, onoff(st.published)),
                 )],
                 vec![button(
                     "Полный доступ",
-                    format!("rd|e={}", onoff(st.allow_desktop)),
+                    format!("rd|s={}|e={}", st.uuid, onoff(st.allow_desktop)),
                 )],
                 vec![button(
                     "Обновления",
-                    format!("ru|e={}", onoff(st.disable_updates)),
+                    format!("ru|s={}|e={}", st.uuid, onoff(st.disable_updates)),
                 )],
                 vec![button("Игры", "mg"), button("Исходник описания", "mx")],
                 vec![button("Назад", "mp")],
@@ -1352,6 +1632,7 @@ impl App {
         owner: &str,
         selected: Option<&str>,
         kind: &str,
+        timezone: chrono_tz::Tz,
     ) -> Result<Out> {
         let limit = std::env::var("EXPORT_ROW_LIMIT")
             .ok()
@@ -1422,7 +1703,8 @@ impl App {
                         .filter(|s| s.server_id == st.uuid)
                         .cloned()
                         .collect::<Vec<_>>();
-                    let rows = export::session_rows(&list, stations, &catalog, limit, now)?;
+                    let rows =
+                        export::session_rows(&list, stations, &catalog, limit, now, timezone)?;
                     let label = export::slug(&st.name);
                     files.push((
                         format!("drova-sessions-{label}-{timestamp}.csv"),
@@ -1430,7 +1712,8 @@ impl App {
                     ));
                 }
             } else {
-                let rows = export::session_rows(&sessions, stations, &catalog, limit, now)?;
+                let rows =
+                    export::session_rows(&sessions, stations, &catalog, limit, now, timezone)?;
                 files.push((
                     format!("drova-sessions-{timestamp}.xlsx"),
                     tokio::task::spawn_blocking(move || {

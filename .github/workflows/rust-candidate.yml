@@ -1,0 +1,40 @@
+name: Rust candidate
+
+on:
+  push:
+    branches: [rust-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen --dev
+      - run: |
+          cargo fmt --check --manifest-path rust-bot/Cargo.toml
+          cargo fmt --check --manifest-path rust-watcher/Cargo.toml
+          cargo test --locked --manifest-path rust-bot/Cargo.toml
+          cargo test --locked --manifest-path rust-watcher/Cargo.toml
+          cargo build --locked --manifest-path rust-bot/Cargo.toml
+          cargo build --locked --manifest-path rust-watcher/Cargo.toml
+      - run: |
+          python rust-bot/tests/smoke.py rust-bot/target/debug/drova-telegram-rust
+          python rust-bot/tests/notice_smoke.py rust-bot/target/debug/drova-telegram-rust
+          python rust-bot/tests/watcher_backlog_smoke.py rust-bot/target/debug/drova-telegram-rust
+          python rust-watcher/tests/smoke.py rust-watcher/target/debug/steam-watcher-rust rust-bot/target/debug/drova-telegram-rust
+          uv run python scripts/rehearse_rust_import.py \
+            --bot rust-bot/target/debug/drova-telegram-rust \
+            --watcher rust-watcher/target/debug/steam-watcher-rust
+      - run: uv run python scripts/check_compose.py
+      - name: Build both images without publishing
+        run: |
+          docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" -t drova-bot:rust-ci rust-bot
+          docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" -f rust-watcher/Dockerfile -t steam-watcher:rust-ci .

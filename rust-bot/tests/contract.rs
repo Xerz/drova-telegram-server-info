@@ -122,3 +122,114 @@ fn does_not_open_an_existing_python_database() {
         .unwrap();
     assert_eq!(tables, 1);
 }
+
+#[test]
+fn game_pages_checkpoint_across_restart_and_keep_bootstrap_and_reset_quiet() {
+    use drova_telegram_rust::store::Store;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("notices.sqlite3");
+    let key = fernet::Fernet::generate_key();
+    let db = Store::open(&path, &key).unwrap();
+    db.connect(5, "owner", "no-real-token").unwrap();
+    db.set_notice(5, "games", 5, "all").unwrap();
+    db.ingest_page(
+        5,
+        "games",
+        &[("old-1".into(), "history".into())],
+        Some("stream:1"),
+        10,
+        false,
+    )
+    .unwrap();
+    drop(db);
+    let db = Store::open(&path, &key).unwrap();
+    let sub = db.notice(5, "games").unwrap().unwrap();
+    assert_eq!(sub.cursor.as_deref(), Some("stream:1"));
+    assert!(!sub.initialized);
+    db.ingest_page(
+        5,
+        "games",
+        &[("old-2".into(), "history".into())],
+        Some("stream:2"),
+        10,
+        true,
+    )
+    .unwrap();
+    assert!(db.outbox(10).unwrap().is_empty());
+    assert!(db.notice(5, "games").unwrap().unwrap().initialized);
+    db.ingest_page(
+        5,
+        "games",
+        &[("new".into(), "deliver".into())],
+        Some("stream:3"),
+        11,
+        false,
+    )
+    .unwrap();
+    drop(db);
+    let db = Store::open(&path, &key).unwrap();
+    assert_eq!(
+        db.notice(5, "games").unwrap().unwrap().cursor.as_deref(),
+        Some("stream:3")
+    );
+    let pending = db.outbox(11).unwrap();
+    assert_eq!(pending.len(), 1);
+    db.sent(&pending[0]).unwrap();
+    db.rebase(5, "games", "new-stream:0").unwrap();
+    db.ingest_page(
+        5,
+        "games",
+        &[("new-stream:1".into(), "history".into())],
+        Some("new-stream:1"),
+        12,
+        false,
+    )
+    .unwrap();
+    db.ingest_page(
+        5,
+        "games",
+        &[("new-stream:2".into(), "history".into())],
+        Some("new-stream:2"),
+        12,
+        true,
+    )
+    .unwrap();
+    assert!(db.outbox(12).unwrap().is_empty());
+    db.ingest_page(
+        5,
+        "games",
+        &[("new-stream:3".into(), "deliver".into())],
+        Some("new-stream:3"),
+        13,
+        true,
+    )
+    .unwrap();
+    assert_eq!(db.outbox(13).unwrap().len(), 1);
+}
+
+#[test]
+fn export_respects_profile_timezone_at_the_date_boundary() {
+    use drova_telegram_rust::{drova::Session, export::session_rows, view::Catalog};
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T20:30:00Z")
+        .unwrap()
+        .to_utc();
+    let session: Session = serde_json::from_value(serde_json::json!({
+        "uuid": "f", "server_id": "s", "created_on": now.timestamp_millis(), "score": 4
+    }))
+    .unwrap();
+    let rows = |zone| {
+        session_rows(
+            std::slice::from_ref(&session),
+            &[],
+            &Catalog::new(),
+            200,
+            now,
+            zone,
+        )
+        .unwrap()
+    };
+    assert_eq!(rows(chrono_tz::Europe::Moscow)[0][6], "2026-12-04");
+    let yekat = rows(chrono_tz::Asia::Yekaterinburg);
+    assert_eq!(yekat[0][6], "2026-12-05");
+    assert_eq!(yekat[0][20], "4");
+}

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub struct Store {
-    connection: Connection,
+    pub(crate) connection: Connection,
     cipher: Fernet,
 }
 
@@ -14,6 +14,7 @@ pub struct Profile {
     pub limit: u32,
     pub owner: Option<String>,
     pub station: Option<String>,
+    pub timezone: Option<String>,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -22,10 +23,42 @@ impl Default for Profile {
             limit: 5,
             owner: None,
             station: None,
+            timezone: None,
         }
     }
 }
 impl Store {
+    pub fn open_migrated(path: &Path, key: &str) -> Result<Self> {
+        let marker = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context("missing imported Rust database")?;
+        let revision: String = marker
+            .query_row(
+                "SELECT source_revision FROM migration_info WHERE name='python'",
+                [],
+                |r| r.get(0),
+            )
+            .context("Rust database is missing a verified Python import")?;
+        if revision != crate::migration::REVISION {
+            bail!("unsupported Python source revision");
+        }
+        let cipher = Fernet::new(key).context("invalid BOT_SECRET_KEY; expected a Fernet key")?;
+        let sample: Option<String> = marker
+            .query_row(
+                "SELECT encrypted_token FROM profiles WHERE encrypted_token IS NOT NULL LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(sample) = sample {
+            cipher.decrypt(&sample).map_err(|_| {
+                anyhow::anyhow!("BOT_SECRET_KEY does not match the imported profiles")
+            })?;
+        }
+        drop(marker);
+        let store = Self::open(path, key)?;
+        store.require_migrated()?;
+        Ok(store)
+    }
     pub fn open(path: &Path, key: &str) -> Result<Self> {
         let cipher = Fernet::new(key).context("invalid BOT_SECRET_KEY; expected a Fernet key")?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -53,7 +86,8 @@ impl Store {
                 owner TEXT,
                 encrypted_token TEXT,
                 station TEXT,
-                session_limit INTEGER NOT NULL DEFAULT 5 CHECK(session_limit BETWEEN 1 AND 100)
+                session_limit INTEGER NOT NULL DEFAULT 5 CHECK(session_limit BETWEEN 1 AND 100),
+                timezone TEXT
             );
             CREATE TABLE IF NOT EXISTS notice_subscriptions(
                 chat_id INTEGER NOT NULL,
@@ -62,6 +96,9 @@ impl Store {
                 mode TEXT NOT NULL,
                 cursor TEXT,
                 initialized INTEGER NOT NULL DEFAULT 0,
+                revision TEXT,
+                suspended INTEGER NOT NULL DEFAULT 0,
+                game_policy TEXT,
                 PRIMARY KEY(chat_id,kind),
                 FOREIGN KEY(chat_id) REFERENCES profiles(chat_id) ON DELETE CASCADE
             );
@@ -73,18 +110,55 @@ impl Store {
                 event_key TEXT NOT NULL,
                 body TEXT,
                 due INTEGER NOT NULL,
+                exact INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(chat_id,kind,event_key),
                 FOREIGN KEY(chat_id,kind) REFERENCES notice_subscriptions(chat_id,kind) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS migration_info(
+                name TEXT PRIMARY KEY, source_revision TEXT NOT NULL
+            );
             COMMIT;",
         )?;
+        let tx = connection.unchecked_transaction()?;
+        for (table, name, definition) in [
+            ("profiles", "timezone", "TEXT"),
+            ("notice_subscriptions", "revision", "TEXT"),
+            (
+                "notice_subscriptions",
+                "suspended",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("notice_subscriptions", "game_policy", "TEXT"),
+            ("notice_events", "exact", "INTEGER NOT NULL DEFAULT 0"),
+            ("notice_events", "attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+                params![table, name],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                ))?;
+            }
+        }
+        tx.commit()?;
         Ok(Self { connection, cipher })
     }
     pub fn profile(&self, chat: i64) -> Result<Profile> {
-        let row: Option<(Option<String>,Option<String>,Option<String>,u32)> = self.connection.query_row(
-            "SELECT owner, encrypted_token, station, session_limit FROM profiles WHERE chat_id=?",
-            [chat], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let Some((owner, cipher, station, limit)) = row else {
+        type ProfileRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            u32,
+            Option<String>,
+        );
+        let row: Option<ProfileRow> = self.connection.query_row(
+            "SELECT owner, encrypted_token, station, session_limit, timezone FROM profiles WHERE chat_id=?",
+            [chat], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let Some((owner, cipher, station, limit, timezone)) = row else {
             return Ok(Profile::default());
         };
         let token = cipher
@@ -101,6 +175,7 @@ impl Store {
             owner,
             station,
             limit,
+            timezone,
         })
     }
     pub fn connect(&self, chat: i64, owner: &str, token: &str) -> Result<()> {
@@ -158,6 +233,9 @@ pub struct Notice {
     pub mode: String,
     pub cursor: Option<String>,
     pub initialized: bool,
+    pub revision: Option<String>,
+    pub suspended: bool,
+    pub game_policy: Option<String>,
 }
 pub struct QueuedNotice {
     pub chat: i64,
@@ -165,11 +243,13 @@ pub struct QueuedNotice {
     pub target: i64,
     pub key: String,
     pub text: String,
+    pub exact: bool,
+    attempts: u32,
 }
 impl Store {
     pub fn notice(&self, chat: i64, kind: &str) -> Result<Option<Notice>> {
         Ok(self.connection.query_row(
-            "SELECT chat_id,kind,target,mode,cursor,initialized FROM notice_subscriptions WHERE chat_id=? AND kind=?",
+            "SELECT chat_id,kind,target,mode,cursor,initialized,revision,suspended,game_policy FROM notice_subscriptions WHERE chat_id=? AND kind=?",
             params![chat,kind],Self::decode_notice).optional()?)
     }
     fn decode_notice(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notice> {
@@ -180,32 +260,61 @@ impl Store {
             mode: row.get(3)?,
             cursor: row.get(4)?,
             initialized: row.get(5)?,
+            revision: row.get(6)?,
+            suspended: row.get(7)?,
+            game_policy: row.get(8)?,
         })
     }
     pub fn enabled_notices(&self) -> Result<Vec<Notice>> {
-        let mut stmt=self.connection.prepare("SELECT chat_id,kind,target,mode,cursor,initialized FROM notice_subscriptions WHERE mode!='off'")?;
+        let mut stmt=self.connection.prepare("SELECT chat_id,kind,target,mode,cursor,initialized,revision,suspended,game_policy FROM notice_subscriptions WHERE mode!='off' AND suspended=0")?;
         Ok(stmt
             .query_map([], Self::decode_notice)?
             .collect::<rusqlite::Result<_>>()?)
     }
+    pub fn channel_available(&self, chat: i64, target: i64) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM notice_subscriptions WHERE kind='channel' AND target=? AND chat_id<>?)",
+            params![target,chat], |r| r.get(0),
+        )?)
+    }
+
     pub fn set_notice(&self, chat: i64, kind: &str, target: i64, mode: &str) -> Result<()> {
         if !matches!(kind, "personal" | "channel" | "games") {
             bail!("invalid notice kind")
         }
-        if self
-            .notice(chat, kind)?
-            .is_some_and(|s| s.mode == mode && s.target == target)
+        if kind == "channel" && !self.channel_available(chat, target)? {
+            bail!("channel is already connected to another owner");
+        }
+
+        let existing = self.notice(chat, kind)?;
+        if existing
+            .as_ref()
+            .is_some_and(|s| s.mode == mode && s.target == target && !s.suspended)
         {
             return Ok(());
         }
         let tx = self.connection.unchecked_transaction()?;
+        if kind != "games" && existing.is_some_and(|s| s.target == target) {
+            tx.execute(
+                "UPDATE notice_subscriptions SET mode=?,initialized=0,suspended=0,
+                 revision='r'||lower(hex(randomblob(8))) WHERE chat_id=? AND kind=?",
+                params![mode, chat, kind],
+            )?;
+            tx.execute(
+                "UPDATE notice_events SET body=NULL WHERE chat_id=? AND kind=? AND body IS NOT NULL",
+                params![chat,kind],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         tx.execute(
             "DELETE FROM notice_subscriptions WHERE chat_id=? AND kind=?",
             params![chat, kind],
         )?;
         tx.execute(
-            "INSERT INTO notice_subscriptions(chat_id,kind,target,mode) VALUES(?,?,?,?)",
-            params![chat, kind, target, mode],
+            "INSERT INTO notice_subscriptions(chat_id,kind,target,mode,revision) VALUES(?,?,?,?,
+              CASE WHEN ? IN ('personal','channel') THEN 'r'||lower(hex(randomblob(8))) ELSE NULL END)",
+            params![chat, kind, target, mode, kind],
         )?;
         tx.commit()?;
         Ok(())
@@ -225,8 +334,19 @@ impl Store {
         cursor: Option<&str>,
         due: i64,
     ) -> Result<()> {
+        self.ingest_page(chat, kind, items, cursor, due, true)
+    }
+    pub fn ingest_page(
+        &self,
+        chat: i64,
+        kind: &str,
+        items: &[(String, String)],
+        cursor: Option<&str>,
+        due: i64,
+        final_page: bool,
+    ) -> Result<()> {
         let tx = self.connection.unchecked_transaction()?;
-        let state:Option<bool>=tx.query_row("SELECT initialized FROM notice_subscriptions WHERE chat_id=? AND kind=? AND mode!='off'",
+        let state:Option<bool>=tx.query_row("SELECT initialized FROM notice_subscriptions WHERE chat_id=? AND kind=? AND mode!='off' AND suspended=0",
             params![chat,kind],|r|r.get(0)).optional()?;
         let Some(initialized) = state else {
             return Ok(());
@@ -238,8 +358,56 @@ impl Store {
                 statement.execute(params![chat, kind, key, initialized.then_some(body), due])?;
             }
         }
-        tx.execute("UPDATE notice_subscriptions SET initialized=1,cursor=COALESCE(?,cursor) WHERE chat_id=? AND kind=?",
-            params![cursor,chat,kind])?;
+        tx.execute("UPDATE notice_subscriptions SET initialized=(initialized OR ?),cursor=COALESCE(?,cursor) WHERE chat_id=? AND kind=?",
+            params![final_page,cursor,chat,kind])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn ingest_feedback(
+        &self,
+        chat: i64,
+        kind: &str,
+        items: &[(String, Vec<String>)],
+        due: i64,
+    ) -> Result<()> {
+        let tx = self.connection.unchecked_transaction()?;
+        let state: Option<bool> = tx.query_row(
+            "SELECT initialized FROM notice_subscriptions WHERE chat_id=? AND kind=? AND mode!='off' AND suspended=0",
+            params![chat,kind], |r| r.get(0),
+        ).optional()?;
+        let Some(initialized) = state else {
+            return Ok(());
+        };
+        {
+            let mut statement = tx.prepare(
+                "INSERT OR IGNORE INTO notice_events(chat_id,kind,event_key,body,due,exact) VALUES(?,?,?,?,?,1)"
+            )?;
+            for (key, parts) in items {
+                let Some(first) = parts.first() else { continue };
+                let n = statement.execute(params![
+                    chat,
+                    kind,
+                    key,
+                    initialized.then_some(first),
+                    due
+                ])?;
+                if initialized && n == 1 {
+                    for (n, part) in parts.iter().enumerate().skip(1) {
+                        statement.execute(params![
+                            chat,
+                            kind,
+                            format!("{key}:part:{n}"),
+                            part,
+                            due
+                        ])?;
+                    }
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE notice_subscriptions SET initialized=1 WHERE chat_id=? AND kind=?",
+            params![chat, kind],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -251,9 +419,16 @@ impl Store {
         Ok(())
     }
     pub fn outbox(&self, now: i64) -> Result<Vec<QueuedNotice>> {
-        let mut stmt=self.connection.prepare("SELECT e.chat_id,e.kind,s.target,e.event_key,e.body
+        let mut stmt = self.connection.prepare(
+            "SELECT e.chat_id,e.kind,s.target,e.event_key,e.body,e.exact,e.attempts
             FROM notice_events e JOIN notice_subscriptions s USING(chat_id,kind)
-            WHERE e.body IS NOT NULL AND s.mode!='off' AND e.due<=? ORDER BY e.due,e.rowid LIMIT 100")?;
+            WHERE e.body IS NOT NULL AND s.mode!='off' AND s.suspended=0 AND e.due<=?
+            AND NOT EXISTS (
+               SELECT 1 FROM notice_events pre WHERE pre.chat_id=e.chat_id AND pre.kind=e.kind
+                 AND pre.body IS NOT NULL AND pre.exact=1 AND (e.exact=0 OR pre.rowid<e.rowid)
+            )
+            ORDER BY e.due,e.rowid LIMIT 100",
+        )?;
         Ok(stmt
             .query_map([now], |r| {
                 Ok(QueuedNotice {
@@ -262,9 +437,53 @@ impl Store {
                     target: r.get(2)?,
                     key: r.get(3)?,
                     text: r.get(4)?,
+                    exact: r.get(5)?,
+                    attempts: r.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn suspend_channel_target(&self, target: i64) -> Result<()> {
+        let owner: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT chat_id FROM notice_subscriptions WHERE kind='channel' AND target=?",
+                [target],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(chat) = owner {
+            self.suspend_notice(chat, "channel")?;
+        }
+        Ok(())
+    }
+    pub fn suspend_notice(&self, chat: i64, kind: &str) -> Result<()> {
+        self.connection.execute(
+            "UPDATE notice_subscriptions SET suspended=1, revision=
+             CASE WHEN kind='games' THEN NULL ELSE 'r'||lower(hex(randomblob(8))) END
+             WHERE chat_id=? AND kind=? AND suspended=0",
+            params![chat, kind],
+        )?;
+        Ok(())
+    }
+    pub fn retry(&self, item: &QueuedNotice, now: i64) -> Result<()> {
+        let delay = (60_i64 << item.attempts.min(6)).min(3600);
+        self.connection.execute(
+            "UPDATE notice_events SET attempts=attempts+1,due=? WHERE chat_id=? AND kind=? AND event_key=?",
+            params![now.saturating_add(delay), item.chat, item.kind, item.key],
+        )?;
+        Ok(())
+    }
+    pub fn require_migrated(&self) -> Result<()> {
+        let migrated: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM migration_info WHERE name='python')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !migrated {
+            bail!("Rust database is missing a verified Python import");
+        }
+        Ok(())
     }
     pub fn sent(&self, notice: &QueuedNotice) -> Result<()> {
         self.connection.execute(

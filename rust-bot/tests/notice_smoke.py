@@ -3,6 +3,7 @@ import http.server
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,10 +15,20 @@ CHAT = 100
 CHANNEL = -100123
 KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 events = []
+buttons = []
+picker_ids = []
+preview_nonces = []
+LONG = "начало<&\"Ω😀" * 280 + "финал-отзыва"
 polls = 0
 watcher_polls = 0
 boot_epoch = int(time.time() * 1000)
 done = threading.Event()
+request_membership = threading.Event()
+membership_processed = threading.Event()
+request_wizard = threading.Event()
+wizard_confirmed = threading.Event()
+wizard_swap_checked = threading.Event()
+allow_wizard_confirm = threading.Event()
 
 def message(i, text):
     return {"update_id":i, "message":{"from":{"id":CHAT},"message_id":i,
@@ -27,9 +38,20 @@ def cb(i, data):
     return {"update_id":i,"callback_query":{"id":str(i),"data":data,"from":{"id":CHAT},
         "message":{"message_id":i,"chat":{"id":CHAT,"type":"private"}}}}
 
+def membership(i, can_post):
+    return {"update_id":i, "my_chat_member":{
+        "chat":{"id":CHANNEL,"type":"channel"},
+        "from":{"id":CHAT}, "new_chat_member":{"status":"administrator",
+        "user":{"id":ME},"can_post_messages":can_post}}}
+
+def channel_input(i, actor=CHAT, **fields):
+    return {"update_id":i, "message":{"from":{"id":actor},"message_id":i,
+        "chat":{"id":CHAT,"type":"private"},**fields}}
+
 def review(i):
     return {"uuid":f"review-{i}","server_id":"station","created_on":boot_epoch-100000,
-        "finished_on":boot_epoch,"score":4,"score_text":f"test-review-{i}"}
+        "finished_on":boot_epoch,"merchant_id":"test-owner","client_id":"test-customer","score":4,
+        "score_text":f"test-review-{i}" + (LONG if i == 2 else "")}
 
 class Stub(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
@@ -58,10 +80,14 @@ class Stub(http.server.BaseHTTPRequestHandler):
         }
         if path == "/session-manager/sessions":
             polls += 1
-            self.send_body({"sessions":[review(1)] if polls == 1 else [review(1),review(2)]})
+            with sqlite3.connect(db_path) as db:
+                ready = db.execute("SELECT COUNT(*) FROM notice_subscriptions WHERE kind IN ('personal','channel') AND initialized=1 AND mode='all'").fetchone()[0] == 2
+            self.send_body({"sessions":[review(1),review(2)] if ready else [review(1)]})
         elif path == "/v2/events":
             watcher_polls += 1
-            self.send_body({"events":[] if watcher_polls == 1 else [{"id":"steam:1","title":"Synthetic game",
+            with sqlite3.connect(db_path) as db:
+                ready = db.execute("SELECT 1 FROM notice_subscriptions WHERE kind='games' AND initialized=1 AND mode='selected:steam:1'").fetchone() is not None
+            self.send_body({"events":[] if not ready else [{"id":"steam:1","title":"Synthetic game",
                 "stream_id":"synthetic-stream","provider":"steam","seq":42,"buildid":"new"}],
                 "next_cursor":f"stream:{watcher_polls}","has_more":False})
         elif path in response:
@@ -76,26 +102,72 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if action == "getMe":
             result = {"id": ME, "username":"DrovaBot"}
         elif action == "getChat":
-            result = {"id":CHANNEL,"type":"channel"}
+            result = {"id":CHANNEL,"type":"channel","title":"Synthetic <channel>"}
         elif action == "getChatMember":
             assert args["chat_id"] == CHANNEL and args["user_id"] in (ME,CHAT)
             result = {"status":"administrator","can_post_messages":True}
         elif action == "getUpdates":
+            assert args["allowed_updates"] == ["message", "callback_query", "my_chat_member"]
             if args["offset"] == 0:
                 result = [message(1,"/token fake-only"),message(2,f"/feedback_channel {CHANNEL}"),
-                    cb(3,"fm|m=1"),cb(4,"fcm|m=1"),cb(5,"um|m=all")]
+                    cb(3,"fm|c=on"),cb(4,"fcm|d=wrong|c=on"),cb(5,"um|c=all")]
+            elif args["offset"] == 6:
+                revisioned = next(x for x in reversed(buttons) if x.startswith("fcm|") and x.endswith("c=on"))
+                result = [cb(6,revisioned),cb(7,"fm|c=unexpected"),cb(8,"ua|g=1")]
+            elif args["offset"] == 9 and request_membership.is_set():
+                result = [membership(9, False), membership(10, True)]
+            elif args["offset"] == 11 and request_wizard.is_set():
+                result = [cb(11, "fcb")]
+            elif args["offset"] == 12:
+                requested = picker_ids[-1]
+                result = [
+                    channel_input(12, chat_shared={"request_id":requested ^ 1,"chat_id":CHANNEL}),
+                    channel_input(13, actor=101, chat_shared={"request_id":requested,"chat_id":CHANNEL}),
+                    channel_input(14, forward_origin={"type":"channel","chat":{"id":CHANNEL}})]
+            elif args["offset"] == 15:
+                assert len(preview_nonces) == 1, preview_nonces
+                result = [cb(15, "fcb")]
+            elif args["offset"] == 16:
+                assert len(picker_ids) == 2 and picker_ids[0] != picker_ids[1]
+                result = [channel_input(16, chat_shared={"request_id":picker_ids[1],"chat_id":CHANNEL})]
+            elif args["offset"] == 17:
+                assert len(preview_nonces) == 2 and preview_nonces[0] != preview_nonces[1]
+                result = [cb(17, preview_nonces[0])]
+            elif args["offset"] == 18:
+                wizard_swap_checked.set()
+                result = [cb(18, preview_nonces[1])] if allow_wizard_confirm.is_set() else []
+                if not result:
+                    time.sleep(.025)
             else:
                 time.sleep(.15)
+                if args["offset"] == 11:
+                    membership_processed.set()
+                if args["offset"] == 19:
+                    wizard_confirmed.set()
                 result = []
                 if polls>=3 and watcher_polls>=3:
-                    done.set()
+                    if all(any(chat == target and "финал-отзыва" in body for chat,body in events)
+                           for target in [CHAT, CHANNEL]):
+                        done.set()
         elif action == "sendMessage" or action == "editMessageText":
             events.append((args["chat_id"],args["text"]))
+            markup = args.get("reply_markup",{})
+            if "keyboard" in markup:
+                picker = markup["keyboard"][0][0]["request_chat"]
+                assert picker["chat_is_channel"] and picker["bot_administrator_rights"]["can_post_messages"]
+                picker_ids.append(picker["request_id"])
+            inline = [b["callback_data"] for row in markup.get("inline_keyboard",[]) for b in row]
+            buttons.extend(inline)
+            for button in inline:
+                if button.startswith("fcc|"):
+                    assert "Synthetic &lt;channel&gt;" in args["text"]
+                    preview_nonces.append(button)
         elif action not in {"setMyCommands","deleteMessage","answerCallbackQuery"}:
             return self.send_error(404)
         self.send_body({"ok":True,"result":result})
 
 with tempfile.TemporaryDirectory() as root:
+    db_path = pathlib.Path(root,"data/drova-rust.sqlite3")
     with http.server.ThreadingHTTPServer(("127.0.0.1",0), Stub) as server:
         server.daemon_threads = True
         url = f"http://127.0.0.1:{server.server_port}"
@@ -103,6 +175,7 @@ with tempfile.TemporaryDirectory() as root:
         child=subprocess.Popen([str(pathlib.Path(sys.argv[1]).resolve())],cwd=root,
             env={**os.environ,"TELEGRAM_BOT_TOKEN":"123:synthetic","BOT_SECRET_KEY":KEY,
                 "TELEGRAM_API_BASE":url,"DROVA_BASE_URL":url,"RUST_PORT_TEST_NOTICE_SECONDS":"1",
+                "RUST_BOT_REQUIRE_MIGRATED":"0","RUST_BOT_DB":"data/drova-rust.sqlite3",
                 "GAME_UPDATES_ENABLED":"true","STEAM_WATCHER_TOKEN":"fake-watcher","STEAM_WATCHER_URL":url},
             stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         try:
@@ -111,13 +184,31 @@ with tempfile.TemporaryDirectory() as root:
             assert [chat for chat,body in events if "test-review-2" in body] == [CHANNEL,CHAT] or sorted(
                 chat for chat,body in events if "test-review-2" in body) == [CHANNEL,CHAT], events
             assert not any("Synthetic game: new" in body for _,body in events), events
-            import sqlite3
-            db=sqlite3.connect(pathlib.Path(root,"data/drova-rust.sqlite3"))
+            for target in [CHANNEL,CHAT]:
+                parts=[body for chat,body in events if chat == target and ("test-review-2" in body or "продолжение" in body)]
+                assert len(parts) >= 2 and "финал-отзыва" in parts[-1]
+                assert all(len(body.encode("utf-16-le")) // 2 <= 3500 for body in parts)
+                assert '<a href="https://drova.io/stations/station">' in parts[0]
+                assert "Эта станция:" in parts[0]
+            assert any("Состояние уже изменилось" in body for _,body in events)
+            db=sqlite3.connect(db_path)
             jobs=db.execute("select event_key,body,due from notice_events where kind='games'").fetchall()
             assert len(jobs)==1 and jobs[0][0]=="synthetic-stream:42" and jobs[0][2]%3600==0, jobs
+            assert db.execute("SELECT mode FROM notice_subscriptions WHERE kind='games'").fetchone()[0] == "selected:steam:1"
+            request_membership.set()
+            assert membership_processed.wait(5)
+            assert db.execute("SELECT kind,mode,suspended FROM notice_subscriptions WHERE kind IN ('personal','channel') ORDER BY kind").fetchall() == [
+                ("channel","all",1), ("personal","all",0)]
+            request_wizard.set()
+            assert wizard_swap_checked.wait(8), (picker_ids, preview_nonces)
+            assert db.execute("SELECT suspended FROM notice_subscriptions WHERE kind='channel'").fetchone()[0] == 1
+            allow_wizard_confirm.set()
+            assert wizard_confirmed.wait(5)
+            assert db.execute("SELECT mode,suspended FROM notice_subscriptions WHERE kind='channel'").fetchone() == ("all", 0)
         finally:
             child.terminate()
             out,err=child.communicate(timeout=5)
             if out or err:
                 print((out+err).decode(errors="replace"))
+            assert child.returncode == 0, child.returncode
 print("Offline feedback and watcher smoke passed")

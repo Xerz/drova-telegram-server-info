@@ -1,0 +1,18 @@
+# Overlay only. The base Compose project remains on Python unless explicitly overridden.
+services:
+  drova-bot:
+    image: ${RUST_BOT_IMAGE:?set RUST_BOT_IMAGE to the selected Rust image digest}
+    init: true
+    stop_grace_period: 90s
+    environment:
+      RUST_BOT_DB: /data/drova_bot.rust.sqlite3
+      RUST_BOT_REQUIRE_MIGRATED: "1"
+  steam-watcher:
+    image: ${RUST_WATCHER_IMAGE:?set RUST_WATCHER_IMAGE to the selected Rust watcher image digest}
+    environment:
+      RUST_WATCHER_REQUIRE_PREPARED: "1"
+    volumes:
+      - rust-steam-watcher-data:/data
+
+volumes:
+  rust-steam-watcher-data:

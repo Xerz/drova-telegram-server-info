@@ -58,5 +58,56 @@ def main() -> None:
             print(f"{case['name']}: both Compose profiles passed")
 
 
+def rust_overlay() -> None:
+    with tempfile.TemporaryDirectory(prefix="drova-rust-compose-") as directory:
+        project = Path(directory)
+        for name in ("docker-compose.yml", "docker-compose.rust.yml"):
+            (project / name).write_bytes((ROOT / name).read_bytes())
+        bot_image = "ghcr.io/example/bot@sha256:" + "a" * 64
+        watcher_image = "ghcr.io/example/watcher@sha256:" + "b" * 64
+        for enabled in ("false", "true"):
+            (project / ".env").write_text(
+                f"RUST_BOT_IMAGE={bot_image}\n"
+                f"RUST_WATCHER_IMAGE={watcher_image}\n"
+                f"GAME_UPDATES_ENABLED={enabled}\n"
+                "UPDATE_PROVIDERS=steam\n"
+            )
+            result = subprocess.run(
+                [
+                    "docker",
+                    "compose",
+                    "-f",
+                    "docker-compose.yml",
+                    "-f",
+                    "docker-compose.rust.yml",
+                    "--profile",
+                    "steam",
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                cwd=project,
+                env={"PATH": os.environ["PATH"]},
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            services = json.loads(result.stdout)["services"]
+            bot, watcher = services["drova-bot"], services["steam-watcher"]
+            assert bot["image"] == bot_image
+            assert watcher["image"] == watcher_image
+            assert bot["environment"]["GAME_UPDATES_ENABLED"] == enabled
+            assert bot["environment"]["RUST_BOT_REQUIRE_MIGRATED"] == "1"
+            assert bot["environment"]["RUST_BOT_DB"] == "/data/drova_bot.rust.sqlite3"
+            assert watcher["environment"]["UPDATE_PROVIDERS"] == "steam"
+            assert watcher["environment"]["RUST_WATCHER_REQUIRE_PREPARED"] == "1"
+            assert watcher["volumes"][0]["source"] == "rust-steam-watcher-data"
+            assert all(
+                "build" not in service and not service.get("ports") for service in services.values()
+            )
+        print("Rust overlay: both images, preserved flags and separate stores passed")
+
+
 if __name__ == "__main__":
     main()
+    rust_overlay()
