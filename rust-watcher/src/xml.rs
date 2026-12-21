@@ -1,59 +1,17 @@
 //! Public XML metadata only. Never follow URLs from an application or patch response.
+#[cfg(test)]
+use crate::metadata::MAX_BYTES;
 use crate::{
-    metadata::{MAX_BYTES, Metadata, Observation, Result},
+    metadata::{Metadata, Observation, Result},
+    nte::{NTE_MIRROR, NTE_PRIMARY, parse_nte},
     store::Object,
+    xml_fields::{child, hex_digest, numeric_version, optional, required, xml},
 };
+#[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-
-const NTE_PRIMARY: &str =
-    "https://ntecdn2.perfectworld.com/clientRes/publish_PC/Version/Windows/config.xml";
-const NTE_MIRROR: &str =
-    "https://ntecdn1.perfectworld.com/clientRes/publish_PC/Version/Windows/config.xml";
-
-fn xml(body: &[u8]) -> Result<Document<'_>> {
-    if body.len() > MAX_BYTES {
-        return Err("response_too_large");
-    }
-    let text = std::str::from_utf8(body).map_err(|_| "invalid_xml")?;
-    let upper = text.to_ascii_uppercase();
-    if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") || text.contains('\0') {
-        return Err("unsafe_xml");
-    }
-    Document::parse(text).map_err(|_| "invalid_xml")
-}
-
-fn child<'a, 'i>(root: Node<'a, 'i>, name: &str) -> Result<Option<Node<'a, 'i>>> {
-    let mut matches = root.children().filter(|n| n.tag_name() == name.into());
-    let node = matches.next();
-    if matches.next().is_some() {
-        return Err("ambiguous_xml_field");
-    }
-    Ok(node)
-}
-
-fn optional<'a>(root: Node<'a, '_>, name: &str) -> Result<&'a str> {
-    let Some(node) = child(root, name)? else {
-        return Ok("");
-    };
-    let text = node.text().unwrap_or_default().trim();
-    if node.children().any(|n| !n.is_text())
-        || text.chars().count() > 100
-        || text.bytes().any(|b| b < 32)
-    {
-        return Err("invalid_xml_field");
-    }
-    Ok(text)
-}
-
-fn required<'a>(root: Node<'a, '_>, name: &str) -> Result<&'a str> {
-    match optional(root, name)? {
-        "" => Err("invalid_xml_field"),
-        value => Ok(value),
-    }
-}
 
 fn parse_metadata(body: &[u8], guid: &str) -> Result<(String, String)> {
     let doc = xml(body)?;
@@ -78,16 +36,6 @@ fn parse_metadata(body: &[u8], guid: &str) -> Result<(String, String)> {
         required(root, "version")?.to_owned(),
         required(section, "chain_id")?.to_owned(),
     ))
-}
-
-fn numeric_version(value: &str) -> bool {
-    value
-        .split('.')
-        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn hex_digest(value: &str, len: usize) -> bool {
-    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 // None asks the caller to refresh metadata before evaluating the install chain.
@@ -167,37 +115,6 @@ fn parse_chain(body: &[u8], parts: &[&str]) -> Result<Option<Observation>> {
         fingerprint: format!("{:x}", Sha256::digest(bytes)),
         version: version.to_owned(),
     }))
-}
-
-fn parse_nte(body: &[u8]) -> Result<Observation> {
-    let doc = xml(body)?;
-    let root = doc.root_element();
-    if root.tag_name() != "config".into() || required(root, "Tag")? != "baseTag" {
-        return Err("wrong_nte_channel");
-    }
-    let encoded = child(root, "ResConfig")?
-        .and_then(|n| n.text())
-        .ok_or("wrong_nte_channel")?;
-    let data = STANDARD.decode(encoded).map_err(|_| "wrong_nte_channel")?;
-    let config: serde_json::Value =
-        serde_json::from_slice(&data).map_err(|_| "wrong_nte_channel")?;
-    if config["appId"] != "3000001" {
-        return Err("wrong_nte_channel");
-    }
-    let version = required(root, "ResVersion")?;
-    let extra = child(root, "Extra")?.ok_or("invalid_nte_resources")?;
-    let checksum = required(extra, "listHash")?.to_ascii_lowercase();
-    if !numeric_version(version)
-        || !version.contains('.')
-        || !version.bytes().any(|b| matches!(b, b'1'..=b'9'))
-        || !hex_digest(&checksum, 32)
-    {
-        return Err("invalid_nte_resources");
-    }
-    Ok(Observation {
-        fingerprint: format!("{version}:{checksum}"),
-        version: version.to_owned(),
-    })
 }
 
 pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation> {
@@ -379,6 +296,20 @@ mod tests {
         assert!(parse_metadata(WOT_META.as_bytes(), "MK.RU.PRODUCTION").is_err());
         let forbidden = WOT_META.replace("</protocol>", "<generated_section><launch_forbidden>True</launch_forbidden></generated_section></protocol>");
         assert!(parse_metadata(forbidden.as_bytes(), "WOT.EU.PRODUCTION").is_err());
+    }
+
+    #[test]
+    fn nte_preload_metadata_does_not_promote_client_build_or_wrong_region() {
+        let baseline = parse_nte(NTE.as_bytes()).unwrap();
+        let preload = NTE
+            .replace("<AppVersion>0.0", "<AppVersion>1.6.99")
+            .replace("<UpdateResVersion>0.0", "<UpdateResVersion>1.6.99");
+        assert_eq!(parse_nte(preload.as_bytes()), Ok(baseline));
+        let other_region = STANDARD.encode(br#"{"appId":"3009999","branchName":"synthetic"}"#);
+        let start = preload.find("<ResConfig>").unwrap() + "<ResConfig>".len();
+        let end = preload.find("</ResConfig>").unwrap();
+        let wrong = format!("{}{}{}", &preload[..start], other_region, &preload[end..]);
+        assert_eq!(parse_nte(wrong.as_bytes()), Err("wrong_nte_channel"));
     }
 
     #[test]
