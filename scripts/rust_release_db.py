@@ -27,6 +27,10 @@ REGISTRY = Path(__file__).resolve().parents[1] / "rust-watcher/src/registry.json
 SCHEMA_ID = 0x44525253
 SOURCE = "0005_feedback_channels"
 REVISION = "0002_platforms"
+# Python jobs have str(uuid4()) IDs. Sanitized copies use decimal row numbers.
+LEGACY_DIGEST = re.compile(
+    r"legacy-digest:(?:[0-9]+|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"
+)
 
 # Trusted DDL only. Do not copy pages, schema SQL, triggers or deleted values to a test DB.
 BOT_SQL = """
@@ -438,7 +442,7 @@ def _bot(
         )
         if kind == "games":
             if exact:
-                require(re.fullmatch(r"legacy-digest:[0-9]+", identifier), "queue")
+                require(LEGACY_DIGEST.fullmatch(identifier), "queue")
             else:
                 seq = _cursor(identifier, stream, cursors.get(chat, -1))
                 require(

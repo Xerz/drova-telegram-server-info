@@ -15,13 +15,14 @@ import pytest
 from cryptography.fernet import Fernet
 
 from scripts import rust_release_db as db
-from scripts.rehearsal_fixtures import STREAM, seeded_pair
+from scripts.rehearsal_fixtures import CHAT, STREAM, seeded_pair
 
 ROOT = Path(__file__).resolve().parents[1]
 BOT = ROOT / "rust-bot/target/debug/drova-telegram-rust"
 WATCHER = ROOT / "rust-watcher/target/debug/steam-watcher-rust"
 PROVIDERS = "steam,hoyo,wuwa,endfield,battlenet,bsg,epic,wargaming,lesta,nte"
 SECRET = "DO_NOT_COPY_THIS_TEST_VALUE"
+DIGEST_ID = "12345678-9abc-4def-8abc-123456789abc"
 
 
 def execute(path: Path, sql: str, *args: object) -> None:
@@ -95,6 +96,54 @@ def prepare(folder: Path) -> Path:
     out = folder / "prepared"
     db.prepare(folder / "sealed", folder / "pin", PROVIDERS, out)
     return out
+
+
+@pytest.mark.parametrize("body", [SECRET, None])
+def test_uuid_digest_is_accepted_and_scrubbed(pair: Path, body: str | None) -> None:
+    execute(
+        pair / "bot",
+        "INSERT INTO notice_events VALUES(88,'games',?,?,101,1,3)",
+        f"legacy-digest:{DIGEST_ID}",
+        body,
+    )
+    out = prepare(pair)
+    db.compare(out, PROVIDERS)
+    with closing(sqlite3.connect(out / db.BOT)) as con:
+        key, text, attempts = con.execute(
+            "SELECT event_key, body, attempts FROM notice_events WHERE kind='games' AND exact=1"
+        ).fetchone()
+    assert key.startswith("legacy-digest:") and key.removeprefix("legacy-digest:").isdecimal()
+    assert (text is None) == (body is None) and text != SECRET and attempts == 3
+    assert DIGEST_ID.encode() not in (out / db.BOT).read_bytes()
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        DIGEST_ID,
+        "legacy-digest:",
+        "legacy-digest:bad",
+        "legacy-digest:" + DIGEST_ID.upper(),
+        "legacy-digest:" + DIGEST_ID.replace("-", ""),
+        "legacy-digest:" + DIGEST_ID.replace("-4def", "-1def"),
+        "legacy-digest:" + DIGEST_ID.replace("-8abc", "-7abc"),
+        "legacy-digest:" + DIGEST_ID + ":1",
+    ],
+)
+def test_reject_invalid_legacy_digest(pair: Path, identifier: str) -> None:
+    execute(pair / "bot", "INSERT INTO notice_events VALUES(88,'games',?,NULL,0,1,0)", identifier)
+    with pytest.raises(db.Blocked, match="queue"):
+        seal(pair)
+
+
+def test_legacy_digest_does_not_replace_game_cursor(pair: Path) -> None:
+    execute(
+        pair / "bot",
+        "INSERT INTO notice_events VALUES(88,'games',?,NULL,0,0,0)",
+        f"legacy-digest:{DIGEST_ID}",
+    )
+    with pytest.raises(db.Blocked, match="cursor"):
+        seal(pair)
 
 
 def test_seal_wal_full_check_then_private_copy(pair: Path, template: Path) -> None:
@@ -297,7 +346,20 @@ def test_real_import_and_repeat_offline_check(tmp_path: Path) -> None:
         subprocess.run(args, cwd=tmp_path, check=True, env=env, timeout=15, capture_output=True)
 
     with seeded_pair(tmp_path, key, "platforms") as (source, watcher):
+        execute(
+            source,
+            "INSERT INTO update_digest_parts "
+            "(id,chat_id,text,status,attempts,next_attempt_at,created_at,part_number) "
+            "VALUES(?,?,?,'pending',2,100,1,0)",
+            DIGEST_ID,
+            CHAT,
+            SECRET,
+        )
         run(BOT, "--import-python", source, "bot")
+        with closing(sqlite3.connect(tmp_path / "bot")) as con:
+            assert con.execute(
+                "SELECT event_key,attempts FROM notice_events WHERE kind='games' AND exact=1"
+            ).fetchall() == [(f"legacy-digest:{DIGEST_ID}", 2)]
         with (
             closing(sqlite3.connect(watcher)) as src,
             closing(sqlite3.connect(tmp_path / "watcher")) as dst,
