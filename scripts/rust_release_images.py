@@ -42,6 +42,16 @@ def _check(condition: bool, reason: str) -> None:
         raise ValueError(f"release archive rejected: {reason}")
 
 
+def _creation_metadata(item: dict[str, Any]) -> bool:
+    values = item.get("annotations", {})
+    return isinstance(values, dict) and all(
+        key in {"org.opencontainers.image.created", "buildkit/createdat"}
+        and isinstance(value, str)
+        and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,18}(?:Z|[+-][0-9:]{5})", value)
+        for key, value in values.items()
+    )
+
+
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
     obj = dict(items)
     # Docker decodes struct field names case-insensitively.
@@ -187,7 +197,7 @@ class _Pair:
     def descriptor(self, desc: dict[str, Any], kinds: set[str]) -> str:
         _check(
             set(desc) <= {"digest", "mediaType", "size", "platform", "annotations"}
-            and not desc.get("annotations")
+            and _creation_metadata(desc)
             and desc["mediaType"] in kinds
             and bool(ID.fullmatch(desc["digest"])),
             "image descriptor",
@@ -290,7 +300,7 @@ class _Pair:
             manifest = _json(self.raw(self.descriptor(desc, MANIFEST)))
             _check(
                 set(manifest) <= {"schemaVersion", "mediaType", "config", "layers", "annotations"}
-                and not manifest.get("annotations")
+                and _creation_metadata(manifest)
                 and manifest["schemaVersion"] == 2
                 and manifest.get("mediaType", desc["mediaType"]) == desc["mediaType"],
                 "OCI manifest",

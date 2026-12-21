@@ -102,25 +102,11 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$REVISION"
           cd "$RUNNER_TEMP"
-          docker image save -o pair.tar "$(cat bot.iid)" "$(cat watcher.iid)"
+          docker image save -o source.tar "$(cat bot.iid)" "$(cat watcher.iid)"
           printf 'Tested revision %s\nBot %s\nWatcher %s\n' \
             "$REVISION" "$(cat bot.iid)" "$(cat watcher.iid)" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify the saved pair with the controller parser
-        run: |
-          uv run --frozen python - <<'PYTHON'
-          import os
-          import tempfile
-          import zipfile
-          from pathlib import Path
-          from scripts.rust_release_images import inspect_pair
-          root = Path(os.environ["RUNNER_TEMP"])
-          with tempfile.TemporaryDirectory() as tmp:
-              archive = Path(tmp) / "check.zip"
-              with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as out:
-                  for name in ("bot.iid", "watcher.iid", "pair.tar"):
-                      out.write(root / name, name)
-              inspect_pair(archive, os.environ["REVISION"])
-          PYTHON
+        run: uv run --frozen python -m scripts.package_rust_images
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-pair-${{ env.REVISION }}-${{ github.run_id }}-${{ github.run_attempt }}

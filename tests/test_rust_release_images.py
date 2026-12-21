@@ -90,11 +90,15 @@ class Pair:
             else:
                 cfg, descriptor = self.add_blob(config, "config.v1+json")
                 blob, layer_desc = self.add_blob(gzip.compress(layer, mtime=0), "layer.v1.tar+gzip")
+                layer_desc["annotations"] = {"buildkit/createdat": "2026-01-03T11:00:00.123456789Z"}
                 _, manifest = self.add_blob(
                     packed(
                         {
                             "schemaVersion": 2,
                             "mediaType": OCI + "manifest.v1+json",
+                            "annotations": {
+                                "org.opencontainers.image.created": "2026-01-03T11:00:00Z"
+                            },
                             "config": descriptor,
                             "layers": [layer_desc],
                         }
@@ -363,3 +367,40 @@ def test_import_verifies_engine_result(
     else:
         assert images.import_pair(path, HEAD, expected=pair.ids) == pair.ids
     assert actions.count("load") == 1
+
+
+def test_containerd_packaging_preserves_tested_ids_without_runner_names(tmp_path: Path) -> None:
+    from scripts.package_rust_images import package
+
+    pair = Pair("dual", use_manifest_id=True)
+    for desc in pair.index["manifests"]:
+        desc["annotations"] = {"io.containerd.image.name": "local-build:fixture"}
+    for record in pair.legacy:
+        record["RepoTags"] = ["local-build:fixture"]
+    raw = pair.zip(tmp_path)
+    with pytest.raises(ValueError):
+        images.inspect_pair(raw, HEAD)
+    with zipfile.ZipFile(raw) as z:
+        for name in z.namelist():
+            (tmp_path / ("source.tar" if name == "pair.tar" else name)).write_bytes(z.read(name))
+    package(tmp_path, HEAD)
+    with zipfile.ZipFile(raw, "w") as z:
+        for name in ("bot.iid", "watcher.iid", "pair.tar"):
+            z.write(tmp_path / name, name)
+    assert images.inspect_pair(raw, HEAD) == pair.ids
+    with tarfile.open(tmp_path / "pair.tar") as tar:
+        for name, value in pair.files.items():
+            remote = tar.extractfile(name)
+            assert remote and remote.read() == value
+
+
+def test_containerd_missing_manifest_blocks_upload(tmp_path: Path) -> None:
+    from scripts.package_rust_images import package
+
+    pair = Pair("dual", use_manifest_id=True)
+    pair.files.pop("blobs/sha256/" + pair.ids["bot"][7:])
+    with zipfile.ZipFile(pair.zip(tmp_path)) as z:
+        for name in z.namelist():
+            (tmp_path / ("source.tar" if name == "pair.tar" else name)).write_bytes(z.read(name))
+    with pytest.raises(ValueError):
+        package(tmp_path, HEAD)
