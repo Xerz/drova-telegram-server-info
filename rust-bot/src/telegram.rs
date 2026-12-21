@@ -146,7 +146,7 @@ impl Telegram {
     }
 }
 
-fn plain_text(source: &str) -> String {
+pub(crate) fn plain_text(source: &str) -> String {
     let mut result = String::new();
     let mut rest = source;
     while let Some((before, after)) = rest.split_once('<') {

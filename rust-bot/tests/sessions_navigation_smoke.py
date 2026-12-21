@@ -53,6 +53,10 @@ class Harness(http.server.ThreadingHTTPServer):
         self.calls = []
         self.update_number = 0
         self.message_number = 1000
+        self.reject_next_edit = False
+        self.station_failures = 0
+        self.long_dashboard = False
+        self.mutations = 0
 
     def update(self, payload):
         self.update_number += 1
@@ -113,12 +117,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ]
             self.reply({"sessions": rows})
             return
+        if target.path == "/server-manager/servers" and self.server.station_failures:
+            self.server.station_failures -= 1
+            self.send_error(503)
+            return
+        if target.path == "/server-manager/servers" and self.server.long_dashboard:
+            self.reply([
+                {"uuid": f"test-long-{i}", "name": f"Станция {i} " + "<&>" * 25,
+                 "state": "ONLINE", "published": True}
+                for i in range(45)
+            ])
+            return
         routes = {
             "/accounting/myaccount": {"uuid": "test-owner"},
             "/server-manager/servers": [
-                {"uuid": "alpha", "name": "Альфа & <1>", "state": "ONLINE", "published": True},
+                {"uuid": "alpha", "name": "Альфа & <1>", "state": "ONLINE",
+                 "published": True, "allow_desktop": False},
                 {"uuid": "beta", "name": "Бета", "state": "ONLINE", "published": True},
             ],
+            "/server-manager/serverproduct/list4edit2/alpha": [
+                {"productId": "game", "name": "Game <demo>", "enabled": True},
+            ],
+            "/accounting/prepaid/list_unused_promocodes/false": [],
+            "/accounting/prepaid/prepaid_stats4merchant/test-owner": {},
+            "/accounting/tinkoff/prepaid/getOpenedDeals": [],
+            "/accounting/prepaid/list4merchant/test-owner": [],
+            "/accounting/statistics/myserverusageprepared": {},
+            "/server-manager/serverendpoint/list/alpha": [],
+            "/server-manager/serverendpoint/list/beta": [],
+            "/server-manager/servers/alpha": {"description": "Синтетическое описание"},
             "/product-manager/product/listfull2": [{"productId": "game", "title": "Game <demo>"}],
         }
         if target.path not in routes:
@@ -132,8 +159,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.calls.append(action)
         args = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         result = True
+        if self.path.startswith("/server-manager/") or self.path.startswith("/accounting/"):
+            self.server.mutations += 1
+            self.reply({})
+            return
         if action == "getMe":
             result = {"id": 123, "username": "SyntheticBot"}
+        elif action == "getChat":
+            result = {"id": -100123, "type": "channel", "title": "Синтетический канал"}
+        elif action == "getChatMember":
+            result = {"status": "administrator", "can_post_messages": True}
         elif action == "getUpdates":
             offset = args.get("offset", 0)
             self.server.acked.put(offset)
@@ -145,6 +180,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # Telegram keeps an update until a later request acknowledges its ID.
                 result = [update for update in self.server.updates if update["update_id"] >= offset]
         elif action in {"sendMessage", "editMessageText"}:
+            if len(args["text"].encode("utf-16-le")) // 2 > 4096 or (
+                action == "editMessageText" and self.server.reject_next_edit
+            ):
+                self.server.reject_next_edit = False
+                self.send_error(400)
+                return
             if action == "sendMessage":
                 self.server.message_number += 1
             mid = args.get("message_id", self.server.message_number)
@@ -235,6 +276,109 @@ def exercise(server):
     empty = click(server, clamped, "Обновить")
     assert "Сессии не найдены" in empty["text"] and "стр. 1" in empty["text"]
     assert server.errors.empty()
+    direct_entry_cases(server)
+    wizard_navigation(server)
+
+
+def direct_entry_cases(server):
+    # Each entry starts a distinct Telegram message, even when it opens the same screen.
+    for command, parents in [
+        ("/help", ["Бот подключен"]),
+        ("/account_menu", ["Бот подключен"]),
+        ("/account", ["Меню аккаунта", "Бот подключен"]),
+        ("/usage", ["Меню аккаунта", "Бот подключен"]),
+        ("/promocode 5", ["Меню аккаунта", "Бот подключен"]),
+        ("/promocodes", ["Меню аккаунта", "Бот подключен"]),
+        ("/station", ["Бот подключен"]),
+        ("/stations", ["Бот подключен"]),
+        ("/stationsInfo", ["Бот подключен"]),
+        ("/disabled", ["Бот подключен"]),
+        ("/station_manage", ["Управление станциями", "Бот подключен"]),
+        ("/games", ["Игры", "Выберите станцию", "Управление станциями", "Бот подключен"]),
+        ("/manage alpha", ["Выберите станцию", "Управление станциями", "Бот подключен"]),
+        ("/game game", [
+            "Выберите игру", "Игры", "Выберите станцию", "Управление станциями", "Бот подключен",
+        ]),
+        ("/server_source", ["Игры", "Выберите станцию", "Управление станциями", "Бот подключен"]),
+        ("/feedback_notifications", ["Бот подключен"]),
+        ("/game_updates", ["Бот подключен"]),
+    ]:
+        view = server.command(command)
+        for parent in parents:
+            view = click(server, view, "Назад")
+            assert parent in str(view), (command, parent, view)
+
+    preview = server.command("/desktop_on")
+    assert "Подтвердите" in preview["text"], preview
+    click(server, preview, "Назад")
+    update = server.callback(preview, "Подтвердить")
+    until_processed(server, update)
+    assert server.mutations == 0 and server.output.empty()
+
+    # A Telegram refusal must not disable the still-visible read-only button.
+    dashboard = server.command("/current")
+    server.station_failures = 3
+    update = server.callback(dashboard, "Управление станциями")
+    until_processed(server, update)
+    assert server.output.empty()
+    server.reject_next_edit = True
+    update = server.callback(dashboard, "Управление станциями")
+    until_processed(server, update)
+    assert server.output.empty()
+    picker = click(server, dashboard, "Управление станциями")
+    assert "Выберите станцию" in picker["text"], picker
+
+    scoped = server.command("/sessions")
+    assert "Альфа &amp; &lt;1&gt;" in scoped["text"]
+    server.reject_next_edit = True
+    update = server.callback(scoped, "Все станции")
+    until_processed(server, update)
+    assert server.output.empty()
+    assert "Альфа &amp; &lt;1&gt;" in server.command("/sessions")["text"]
+
+    # Opening an oversized dashboard from /start must remain one editable message.
+    server.long_dashboard = True
+    menu = server.command("/start")
+    dashboard = click(server, menu, "Текущее состояние станций")
+    assert "Станция 0" in dashboard["text"] and "Станция 44" not in dashboard["text"]
+    page = click(server, dashboard, "Текст →")
+    assert "Станция 44" in page["text"], page
+    returned = click(server, page, "← Текст")
+    assert "Станция 0" in returned["text"]
+    assert "Бот подключен" in click(server, returned, "Назад")["text"]
+
+
+def wizard_navigation(server):
+    panel = server.command("/feedback_channel")
+    server.callback(panel, "Подключить канал")
+    replies = [server.output.get(timeout=8) for _ in range(2)]
+    keyboard = next(m for m in replies if "keyboard" in m.get("reply_markup", {}))
+    screen = next(m for m in replies if m["method"] == "editMessageText")
+    assert screen["message_id"] == panel["message_id"] != keyboard["message_id"]
+    request_id = keyboard["reply_markup"]["keyboard"][0][0]["request_chat"]["request_id"]
+
+    def share():
+        server.update({"message": {
+            "message_id": server.update_number + 1,
+            "chat": {"type": "private", "id": OWNER},
+            "from": {"id": OWNER},
+            "chat_shared": {"request_id": request_id, "chat_id": -100123},
+        }})
+
+    share()
+    replies = [server.output.get(timeout=8) for _ in range(2)]
+    preview = next(m for m in replies if m["method"] == "editMessageText")
+    assert preview["message_id"] == panel["message_id"]
+    assert "Синтетический канал" in preview["text"]
+    server.callback(preview, "Назад")
+    replies = [server.output.get(timeout=8) for _ in range(2)]
+    returned = next(m for m in replies if m["method"] == "editMessageText")
+    assert returned["message_id"] == panel["message_id"]
+    assert "не подключён" in returned["text"]
+    update = server.callback(preview, "Включить публикацию")
+    until_processed(server, update)
+    assert server.output.empty()
+    assert "не подключён" in server.command("/feedback_notifications")["text"]
 
 
 def main():

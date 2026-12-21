@@ -109,12 +109,14 @@ enum Operation {
     },
 }
 struct Pending {
+    scoped: bool,
     chat: i64,
     owner: String,
     created: Instant,
     operation: Operation,
 }
 struct ChannelDraft {
+    navigation_message: Option<i64>,
     started: Instant,
     request_id: i32,
     owner: String,
@@ -219,12 +221,19 @@ impl App {
             if edit.is_some_and(|id| self.nav.contains_key(&(chat, id))) {
                 return Ok(());
             }
-            self.handle_callback(chat, data).await
+            self.handle_callback(chat, data, false).await
         } else {
             if message["from"]["id"].as_i64() != Some(chat) {
                 return Ok(());
             }
+            let channel_navigation = self
+                .channel_drafts
+                .get(&chat)
+                .and_then(|draft| draft.navigation_message);
             if let Some(reply) = self.channel_input(chat, message).await? {
+                if let Some(origin) = channel_navigation {
+                    return self.channel_navigation_input(chat, origin, reply).await;
+                }
                 return self.deliver(chat, None, reply).await;
             }
             let Some(text) = message["text"].as_str() else {
@@ -240,7 +249,7 @@ impl App {
                     }
                     self.handle(chat, "token", args, 0).await
                 }
-                Some((cmd @ ("start" | "sessions" | "sessions_short"), args)) => {
+                Some((cmd, args)) if Self::navigation_entry(cmd, args) => {
                     return self.open_navigation(chat, cmd, args).await;
                 }
                 Some((cmd, args)) => self.handle(chat, cmd, args, 0).await,
@@ -277,7 +286,7 @@ impl App {
             }
         }
     }
-    async fn handle_callback(&mut self, chat: i64, data: &str) -> Result<Out> {
+    async fn handle_callback(&mut self, chat: i64, data: &str, scoped: bool) -> Result<Out> {
         if data.is_empty() || data.len() > 64 {
             return Ok(EXPIRED.into());
         }
@@ -306,8 +315,26 @@ impl App {
             }
             "fc" | "fcr" => ("feedback_channel", ""),
             "fcb" if values.is_empty() => return self.begin_channel(chat).await,
-            "fcc" => return self.confirm_channel(chat, values.get("d").copied()).await,
+            "fcc" => {
+                if !scoped
+                    && self
+                        .channel_drafts
+                        .get(&chat)
+                        .is_some_and(|d| d.navigation_message.is_some())
+                {
+                    return Ok(STALE.into());
+                }
+                return self.confirm_channel(chat, values.get("d").copied()).await;
+            }
             "fcx" => {
+                if !scoped
+                    && self
+                        .channel_drafts
+                        .get(&chat)
+                        .is_some_and(|d| d.navigation_message.is_some())
+                {
+                    return Ok(STALE.into());
+                }
                 let Some(nonce) = values.get("d").copied() else {
                     return Ok(STALE.into());
                 };
@@ -410,6 +437,9 @@ impl App {
                 let Some(seq) = values.get("d").and_then(|d| d.parse::<u64>().ok()) else {
                     return Ok(EXPIRED.into());
                 };
+                if !scoped && self.pending.get(&seq).is_some_and(|p| p.scoped) {
+                    return Ok(EXPIRED.into());
+                }
                 return self.confirm(chat, seq, act == "ry").await;
             }
             _ => return Ok(EXPIRED.into()),
@@ -464,6 +494,7 @@ impl App {
         self.channel_drafts.insert(
             chat,
             ChannelDraft {
+                navigation_message: None,
                 started: Instant::now(),
                 request_id,
                 owner,
@@ -506,7 +537,7 @@ impl App {
             if !self.channel_drafts.contains_key(&chat) {
                 return Ok(None);
             }
-            if message["text"] == "Отмена" {
+            if message["text"] == "Отмена" || message["text"] == "/cancel" {
                 return Ok(Some(self.cancel_channel(chat).await?));
             }
             return Ok(None);
@@ -1425,6 +1456,7 @@ impl App {
         self.pending.insert(
             seq,
             Pending {
+                scoped: false,
                 chat,
                 owner,
                 created: Instant::now(),
