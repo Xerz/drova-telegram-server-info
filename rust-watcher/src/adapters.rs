@@ -1,5 +1,5 @@
 //! Public release metadata only. Never fetch the advertised game or launcher files.
-use crate::metadata::{Metadata, Observation, Result, decode_zlib};
+use crate::metadata::{Metadata, Observation, Result, checked_text, checksum, text, version_hash};
 use crate::store::Object;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -9,32 +9,6 @@ use url::Url;
 const WUWA_BASE: &str = "https://prod-alicdn-gamestarter.kurogame.com/launcher";
 const WUWA_KEY: &str = "50004_obOHXFrFanqsaIEOmuKroCcbZkQRBC7c";
 const INVALID: &str = "invalid_metadata";
-
-fn checked_text(s: &str) -> Result<&str> {
-    if s.trim().is_empty() || s.chars().count() > 100 || s.bytes().any(|b| b < 32) {
-        return Err(INVALID);
-    }
-    Ok(s)
-}
-
-fn text(value: &Value) -> Result<&str> {
-    checked_text(value.as_str().ok_or(INVALID)?)
-}
-
-fn checksum(raw: &str) -> Result<String> {
-    if !(16..=64).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid_checksum");
-    }
-    Ok(raw.to_ascii_lowercase())
-}
-
-fn version_hash(version: &Value, hash: &Value) -> Result<Observation> {
-    let version = text(version)?;
-    Ok(Observation {
-        fingerprint: format!("{version}:{}", checksum(text(hash)?)?),
-        version: version.into(),
-    })
-}
 
 async fn hoyo(client: &mut Metadata, game: &str) -> Result<Observation> {
     let data = client
@@ -223,24 +197,6 @@ fn battle_versions(raw: &[u8]) -> Result<Observation> {
     result.ok_or("region_missing")
 }
 
-async fn bsg(client: &mut Metadata) -> Result<Observation> {
-    let mut body = client
-        .get(
-            "https://launcher.escapefromtarkov.ru/launcher/GetLauncherDistrib",
-            &[("launcherVersion", "15.0.0.4607"), ("provider", "bsg")],
-        )
-        .await?;
-    // Some BSG servers wrap the JSON in zlib without Content-Encoding.
-    if !body.trim_ascii_start().starts_with(b"{") {
-        body = decode_zlib(&body)?;
-    }
-    let data: Value = serde_json::from_slice(&body).map_err(|_| INVALID)?;
-    if data["err"] != 0 {
-        return Err("upstream_error");
-    }
-    version_hash(&data["data"]["Version"], &data["data"]["hash"])
-}
-
 pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation> {
     let kind = obj.kind.as_str();
     let external = obj.external_id.as_str();
@@ -268,7 +224,7 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
             let url = format!("http://us.patch.battle.net:1119/{external}/versions");
             battle_versions(&client.get(&url, &[]).await?)
         }
-        ("bsg", "launcher", "launcher") => bsg(client).await,
+        ("bsg", "launcher", "launcher") => crate::bsg::observe(client).await,
         _ => Err("unsupported_app"),
     }
 }
@@ -556,5 +512,19 @@ mod tests {
         for bad in [compressed, compress(&padded), b"{".to_vec()] {
             assert!(probe(&obj, vec![(BSG, bad)]).await.is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod bsg_probe_tests {
+    #[test]
+    fn launcher_fixture_uses_only_version_and_hash() {
+        let bytes = include_bytes!("../../specs/v2/fixtures/platforms/bsg-launcher.json");
+        let observation = crate::bsg::decode(bytes).unwrap();
+        assert_eq!(observation.version, "15.9.9.1234");
+        assert_eq!(
+            observation.fingerprint,
+            "15.9.9.1234:aabbccddeeff00112233445566778899"
+        );
     }
 }

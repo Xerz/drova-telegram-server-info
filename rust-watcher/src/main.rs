@@ -1,4 +1,5 @@
 mod adapters;
+mod bsg;
 mod epic;
 #[cfg(test)]
 mod lifecycle_tests;
