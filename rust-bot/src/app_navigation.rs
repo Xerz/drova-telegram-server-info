@@ -454,6 +454,16 @@ impl App {
             if Self::station_bound(data) && &profile.station != station {
                 return Ok(());
             }
+            // A previous wizard may still have buttons when another message
+            // owns the draft. Only the live wizard may restart the picker.
+            if data == "fcb"
+                && matches!(frame.screens.last(), Some(Screen::Wizard { .. }))
+                && !self
+                    .valid_channel_draft(chat)?
+                    .is_some_and(|draft| draft.navigation_message == Some(msg))
+            {
+                return Ok(());
+            }
             // Consume the exact action before invoking the legacy handler. Back only
             // restores a snapshot and cannot repeat a mutation or a confirmation.
             if consumes_action(data)
@@ -928,20 +938,11 @@ impl App {
         result
     }
     fn station_bound(data: &str) -> bool {
+        // Confirm only on the original station. Cancellation (rn) must still
+        // discard this chat's pending request after a different station is selected.
         matches!(
             data.split('|').next().unwrap_or_default(),
-            "mg" | "mx"
-                | "gp"
-                | "gs"
-                | "gh"
-                | "gw"
-                | "gt"
-                | "ga"
-                | "rp"
-                | "rd"
-                | "ru"
-                | "ry"
-                | "rn"
+            "mg" | "mx" | "gp" | "gs" | "gh" | "gw" | "gt" | "ga" | "rp" | "rd" | "ru" | "ry"
         )
     }
 

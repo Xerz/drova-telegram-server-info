@@ -280,6 +280,24 @@ def exercise(server):
     wizard_navigation(server)
 
 
+def cancel_after_station_change(server):
+    # A pending action on Alpha can still be cancelled from its own message
+    # after another message has selected Beta. Never revive it on return.
+    preview = server.command("/desktop_on")
+    assert "Подтвердите" in preview["text"]
+    selected = click(server, server.command("/station"), "Бета")
+    assert "Станция выбрана: Бета" in selected["text"]
+    until_processed(server, server.callback(preview, "Отмена"))
+    cancelled = None if server.output.empty() else server.output.get_nowait()
+    selected = click(server, server.command("/station"), "Альфа & <1>")
+    assert "Станция выбрана: Альфа" in selected["text"]
+    until_processed(server, server.callback(preview, "Подтвердить"))
+    assert server.mutations == 0, f"Cancelled request wrote to Drova {server.mutations} time(s)"
+    assert server.output.empty()
+    assert cancelled and cancelled["message_id"] == preview["message_id"]
+    assert cancelled["method"] == "editMessageText" and "Отменено." in cancelled["text"]
+
+
 def direct_entry_cases(server):
     # Each entry starts a distinct Telegram message, even when it opens the same screen.
     for command, parents in [
@@ -315,6 +333,8 @@ def direct_entry_cases(server):
     until_processed(server, update)
     assert server.mutations == 0 and server.output.empty()
 
+    cancel_after_station_change(server)
+
     # A Telegram refusal must not disable the still-visible read-only button.
     dashboard = server.command("/current")
     server.station_failures = 3
@@ -348,14 +368,17 @@ def direct_entry_cases(server):
     assert "Бот подключен" in click(server, returned, "Назад")["text"]
 
 
-def wizard_navigation(server):
-    panel = server.command("/feedback_channel")
-    server.callback(panel, "Подключить канал")
+def wizard_preview(server, panel, label, stale=None):
+    server.callback(panel, label)
     replies = [server.output.get(timeout=8) for _ in range(2)]
     keyboard = next(m for m in replies if "keyboard" in m.get("reply_markup", {}))
     screen = next(m for m in replies if m["method"] == "editMessageText")
     assert screen["message_id"] == panel["message_id"] != keyboard["message_id"]
     request_id = keyboard["reply_markup"]["keyboard"][0][0]["request_chat"]["request_id"]
+
+    if stale is not None:
+        until_processed(server, server.callback(stale, "Выбрать другой"))
+        assert server.output.empty(), "An older wizard replaced the current channel picker"
 
     def share():
         server.update({"message": {
@@ -370,6 +393,15 @@ def wizard_navigation(server):
     preview = next(m for m in replies if m["method"] == "editMessageText")
     assert preview["message_id"] == panel["message_id"]
     assert "Синтетический канал" in preview["text"]
+    return preview
+
+
+def wizard_navigation(server):
+    older = wizard_preview(server, server.command("/feedback_channel"), "Подключить канал")
+    panel = server.command("/feedback_channel")
+    assert panel["message_id"] != older["message_id"]
+    current = wizard_preview(server, panel, "Подключить канал", stale=older)
+    preview = wizard_preview(server, current, "Выбрать другой")
     server.callback(preview, "Назад")
     replies = [server.output.get(timeout=8) for _ in range(2)]
     returned = next(m for m in replies if m["method"] == "editMessageText")
@@ -378,6 +410,8 @@ def wizard_navigation(server):
     update = server.callback(preview, "Включить публикацию")
     until_processed(server, update)
     assert server.output.empty()
+    until_processed(server, server.callback(older, "Выбрать другой"))
+    assert server.output.empty(), "An orphaned wizard reopened the channel picker"
     assert "не подключён" in server.command("/feedback_notifications")["text"]
 
 
