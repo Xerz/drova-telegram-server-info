@@ -144,6 +144,45 @@ def test_docker_hardening_and_cleanup(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "docker.sock" not in " ".join(create)
 
 
+@pytest.mark.parametrize("existing", [{}, {"catalog": 1}, {"blocked": 1}])
+def test_fresh_helper_required_before_first_catalog_request(
+    tmp_path: Path, existing: dict[str, int]
+) -> None:
+    calls: list[str] = []
+
+    class Engine(sandbox.Docker):
+        def start(
+            self,
+            image: str,
+            directory: Path,
+            uid: int,
+            env: dict[str, str],
+            *command: str,
+            network: str = "none",
+            readonly: bool = False,
+        ) -> str:
+            if image == IDS[2]:
+                return "sidecar"
+            assert image == IDS[1]
+            calls.append("watcher")
+            raise sandbox.Blocked("test-stop")
+
+        def call(self, *args: str, env: dict[str, str] | None = None) -> str:
+            if args[0] == "stop":
+                calls.append("cleanup")
+                return ""
+            assert args == ("exec", "sidecar", *sandbox.PROBE, "probe")
+            calls.append("probe")
+            return json.dumps(existing)
+
+    with (
+        Engine(tmp_path) as engine,
+        pytest.raises(sandbox.Blocked, match="fixture-startup" if existing else "test-stop"),
+    ):
+        sandbox.run_pair(engine, tmp_path, *IDS, {}, "fixture", False)
+    assert calls == (["probe", "cleanup"] if existing else ["probe", "watcher", "cleanup"])
+
+
 def test_runner_two_rounds_and_rejects_wrong_image(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

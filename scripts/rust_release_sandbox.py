@@ -237,6 +237,10 @@ def run_pair(
         # Retire this namespace before the next start, including the fake call counters.
         sidecar = engine.start(helper, root / "fixture", 65534, {}, *PROBE, readonly=True)
         cleanup.callback(engine.call, "stop", "--time", "2", sidecar)
+        # Docker start returns before the fixture listens. The watcher requests
+        # the catalog immediately and may not try again during this rehearsal.
+        initial = json.loads(engine.call("exec", sidecar, *PROBE, "probe"))
+        require(initial == {}, "fixture-startup")
         net = f"container:{sidecar}"
         release = {} if legacy else {"RUST_RELEASE_STATE_FILE": f"/data/{MARKER}"}
         start = time.time()
