@@ -24,7 +24,8 @@ cargo build --locked --manifest-path rust-watcher/Cargo.toml
 uv run --frozen python scripts/rehearse_rust_import.py \
   --bot rust-bot/target/debug/drova-telegram-rust \
   --watcher rust-watcher/target/debug/steam-watcher-rust
-uv run --frozen python rust-bot/tests/notice_smoke.py rust-bot/target/debug/drova-telegram-rust
+NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 \
+  uv run --frozen python rust-bot/tests/notice_smoke.py rust-bot/target/debug/drova-telegram-rust
 ```
 
 Run the full watcher smoke **on Linux only** (a Linux VM or Linux CI is fine). It checks
@@ -43,7 +44,8 @@ passed the existing fixture checks. It is not a test of the finished images or a
 
 With Docker Compose v2 available, also run `uv run --frozen python scripts/check_compose.py`.
 That checks rendered configuration, not container startup. See
-[`rust-candidate.yml`](.github/workflows/rust-candidate.yml) for the other baseline checks.
+[`rust-candidate.yml`](.github/workflows/rust-candidate.yml) for the other baseline checks. Apply the same per-command loopback bypass to the bot command and
+watcher-backlog smokes listed there; do not change global proxy settings or dependency downloads.
 Do not claim a Docker rehearsal passed if only the binaries or Compose configuration were checked.
 
 ### Prepare additional migration tests before changing implementation
