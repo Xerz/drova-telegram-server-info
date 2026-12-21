@@ -19,3 +19,18 @@ specs/v2/fixtures/api/raw
 
 *.csv
 *.xlsx
+
+rust-bot/target
+rust-watcher/target
+
+build
+content
+.playwright-mcp
+**/.DS_Store
+**/.env*
+**/*.sqlite*
+**/*.db
+**/*.mmdb
+**/*.bundle
+**/*.pem
+**/*.key

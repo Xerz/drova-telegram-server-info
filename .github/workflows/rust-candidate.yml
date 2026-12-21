@@ -1,0 +1,118 @@
+name: Rust candidate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, rust-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          submodules: false
+      - name: Check both dependency graphs against RustSec and the registry policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$archive.tar.gz" \
+            -o "$RUNNER_TEMP/deny.tar.gz"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/deny.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" "$archive/cargo-deny"
+          for crate in rust-bot rust-watcher; do
+            "$RUNNER_TEMP/$archive/cargo-deny" --manifest-path "$crate/Cargo.toml" \
+              --locked --all-features check advisories sources
+          done
+
+  verify:
+    needs: dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          submodules: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: uv sync --frozen --dev
+      - run: |
+          cargo fmt --check --manifest-path rust-bot/Cargo.toml
+          cargo fmt --check --manifest-path rust-watcher/Cargo.toml
+          cargo test --locked --manifest-path rust-bot/Cargo.toml
+          cargo test --locked --manifest-path rust-watcher/Cargo.toml
+          cargo build --locked --manifest-path rust-bot/Cargo.toml
+          cargo build --locked --manifest-path rust-watcher/Cargo.toml
+      - run: |
+          python rust-bot/tests/smoke.py rust-bot/target/debug/drova-telegram-rust
+          python rust-bot/tests/notice_smoke.py rust-bot/target/debug/drova-telegram-rust
+          python rust-bot/tests/watcher_backlog_smoke.py rust-bot/target/debug/drova-telegram-rust
+          python rust-watcher/tests/smoke.py rust-watcher/target/debug/steam-watcher-rust rust-bot/target/debug/drova-telegram-rust
+          python rust-bot/tests/release_smoke.py rust-bot/target/debug/drova-telegram-rust
+          python rust-watcher/tests/release_health.py rust-watcher/target/debug/steam-watcher-rust
+          uv run --frozen pytest -q tests/test_rust_release_db.py
+          uv run --frozen python scripts/rehearse_rust_import.py \
+            --bot rust-bot/target/debug/drova-telegram-rust \
+            --watcher rust-watcher/target/debug/steam-watcher-rust
+      - run: uv run --frozen python scripts/check_compose.py
+      - name: Build both images without publishing
+        run: |
+          docker build --platform linux/amd64 --provenance=false --label org.opencontainers.image.revision="$REVISION" \
+            --iidfile "$RUNNER_TEMP/bot.iid" -t drova-bot:rust-ci rust-bot
+          docker build --platform linux/amd64 --provenance=false --label org.opencontainers.image.revision="$REVISION" \
+            --iidfile "$RUNNER_TEMP/watcher.iid" -f rust-watcher/Dockerfile -t steam-watcher:rust-ci .
+      - name: Rehearse the built images on isolated synthetic stores
+        run: |
+          docker pull python:3.12-slim
+          uv run --frozen python scripts/rehearsal_images.py \
+            --bot-image "$(cat "$RUNNER_TEMP/bot.iid")" \
+            --watcher-image "$(cat "$RUNNER_TEMP/watcher.iid")"
+      - name: Exercise the Linux sandbox twice on synthetic Rust databases
+        run: |
+          set -euo pipefail
+          bot="$(cat "$RUNNER_TEMP/bot.iid")"
+          watcher="$(cat "$RUNNER_TEMP/watcher.iid")"
+          helper="$(docker image inspect --format '{{.Id}}' python:3.12-slim)"
+          sudo -n env RUST_SANDBOX_TEST_IMAGES="$bot,$watcher,$helper" \
+            "$PWD/.venv/bin/python" -m pytest -q tests/test_rust_release_sandbox.py -k real_images
+      - name: Save exactly the tested images by ID
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          cd "$RUNNER_TEMP"
+          docker image save -o source.tar "$(cat bot.iid)" "$(cat watcher.iid)"
+          printf 'Tested revision %s\nBot %s\nWatcher %s\n' \
+            "$REVISION" "$(cat bot.iid)" "$(cat watcher.iid)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the saved pair with the controller parser
+        run: uv run --frozen python -m scripts.package_rust_images
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-pair-${{ env.REVISION }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bot.iid
+            ${{ runner.temp }}/watcher.iid
+            ${{ runner.temp }}/pair.tar
+          retention-days: 7
+          if-no-files-found: error

@@ -1,0 +1,13 @@
+[advisories]
+yanked = "deny"
+# Only these end-of-maintenance notices, pending owner review. All vulnerabilities
+# and other unmaintained packages remain blocking. No blanket crate exceptions.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Existing chrono timestamps and export compatibility until a tested time migration" },
+    { id = "RUSTSEC-2026-0555", reason = "Existing chrono-tz database names and rendering until a tested timezone migration" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

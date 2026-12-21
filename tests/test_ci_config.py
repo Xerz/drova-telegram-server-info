@@ -3,40 +3,49 @@ from __future__ import annotations
 from pathlib import Path
 
 
-def test_ci_runs_network_free_gates_and_docker_build() -> None:
-    root = Path(__file__).resolve().parents[1]
-    workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+def test_only_read_only_pull_request_workflows_with_pinned_actions() -> None:
+    import re
 
-    assert "uv run pytest" in workflow
-    assert "uv run ruff check" in workflow
-    assert "uv run mypy src tests" in workflow
-    assert "uv run python scripts/check_compose.py" in workflow
-    assert "docker/build-push-action" in workflow
-    assert "docker/login-action@v3" in workflow
-    assert "docker/metadata-action@v5" in workflow
-    assert "packages: write" in workflow
-    assert "ghcr.io/${{ github.repository }}" in workflow
-    assert "platforms: linux/amd64" in workflow
-    assert "cache-from: type=gha" in workflow
-    assert "cache-to: type=gha,mode=max" in workflow
-    assert "github.ref == 'refs/heads/main'" in workflow
-    assert "github.event_name == 'release'" in workflow
-    assert "startsWith(github.event.release.tag_name, 'v')" in workflow
-    assert "release:\n    types: [published]" in workflow
-    assert "needs: test" in workflow
-    assert 'tags:\n      - "v*.*.*"' not in workflow
-    assert workflow.count("flavor: latest=false") == 2
-    assert "type=raw,value=latest,enable={{is_default_branch}}" in workflow
-    assert "type=sha,prefix=sha-,format=short" in workflow
-    assert "type=semver,pattern={{version}}" in workflow
-    assert "type=semver,pattern={{major}}.{{minor}}" in workflow
-    assert workflow.count("value=${{ github.event.release.tag_name }}") == 4
-    assert "type=ref,event=branch" not in workflow
-    assert "push: false" not in workflow
-    assert "--run-live" not in workflow
-    assert "TELEGRAM_BOT_TOKEN" not in workflow
-    assert "BOT_SECRET_KEY" not in workflow
-    assert "DROVA_PROXY_TOKEN" not in workflow
+    workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+    for name in ("ci.yml", "rust-candidate.yml"):
+        workflow = (workflows / name).read_text()
+        assert "pull_request:" in workflow and "branches: [main]" in workflow
+        assert "pull_request_target" not in workflow
+        assert "contents: read" in workflow
+        assert "persist-credentials: false" in workflow
+        assert "github.event.pull_request.head.sha" in workflow
+        assert not re.search(r":\s*write\b", workflow)
+        assert "secrets." not in workflow
+        assert "self-hosted" not in workflow
+        assert "--run-live" not in workflow
+        actions = re.findall(r"uses: (\S+)", workflow)
+        assert actions and all(re.fullmatch(r"[\w/-]+@[0-9a-f]{40}", a) for a in actions)
+    ci = (workflows / "ci.yml").read_text()
+    for gate in ("pytest", "ruff check", "mypy src tests", "python scripts/check_compose.py"):
+        assert f"uv run --frozen {gate}" in ci
+    assert "docker/login-action" not in ci and "ghcr.io" not in ci
+    rust = (workflows / "rust-candidate.yml").read_text()
+    for gate in (
+        "cargo fmt --check",
+        "cargo test --locked",
+        "cargo build --locked",
+        "docker build --platform linux/amd64",
+        "org.opencontainers.image.revision",
+    ):
+        assert rust.count(gate) == 2
+    for gate in (
+        "check advisories sources",
+        "release_health.py",
+        "release_smoke.py",
+        "rehearse_rust_import.py",
+        "rust-pair-",
+        "docker image save",
+        "sha256sum",
+    ):
+        assert gate in rust
+    assert rust.index("scripts/rehearsal_images.py") < rust.index("actions/upload-artifact")
+    assert "continue-on-error" not in rust
+    assert "docker push" not in rust and "docker login" not in rust
 
 
 def test_dockerfile_keeps_runtime_contract() -> None:
@@ -56,6 +65,7 @@ def test_dockerignore_excludes_secrets_and_runtime_data() -> None:
     root = Path(__file__).resolve().parents[1]
     entries = set((root / ".dockerignore").read_text(encoding="utf-8").splitlines())
 
+    assert {"build", "**/*.sqlite*", "**/*.mmdb", "content", ".playwright-mcp"} <= entries
     assert ".env" in entries
     assert ".env.specing" in entries
     assert "persistentData.json" in entries
@@ -66,21 +76,18 @@ def test_dockerignore_excludes_secrets_and_runtime_data() -> None:
 
 def test_watcher_is_private_optional_and_has_separate_image() -> None:
     root = Path(__file__).resolve().parents[1]
-    compose = (root / 'docker-compose.yml').read_text()
-    watcher = (root / 'Dockerfile.steam-watcher').read_text()
-    workflow = (root / '.github/workflows/ci.yml').read_text()
+    compose = (root / "docker-compose.yml").read_text()
+    watcher = (root / "Dockerfile.steam-watcher").read_text()
     assert 'profiles: ["steam"]' in compose
-    assert 'steam-watcher-data:/data' in compose
-    assert 'GAME_UPDATES_ENABLED' in compose
-    assert 'ports:' not in compose
-    assert 'STEAM_WATCHER_TOKEN' in compose
-    assert 'steamcmd_linux.tar.gz' in watcher
-    assert 'USER steam' in watcher
-    assert 'drova_bot.steam_watcher.healthcheck' in watcher
-    assert 'Dockerfile.steam-watcher' in workflow
-    assert 'steam-watcher' in workflow
-    assert 'build:' not in compose
-    assert compose.count('platform: linux/amd64') == 2
-    assert 'image: ${IMAGE_REPOSITORY:-ghcr.io/xerz/drova-telegram-server-info}' in compose
-    assert '}:${IMAGE_TAG:-latest}' in compose
-    assert '}-steam-watcher:${IMAGE_TAG:-latest}' in compose
+    assert "steam-watcher-data:/data" in compose
+    assert "GAME_UPDATES_ENABLED" in compose
+    assert "ports:" not in compose
+    assert "STEAM_WATCHER_TOKEN" in compose
+    assert "steamcmd_linux.tar.gz" in watcher
+    assert "USER steam" in watcher
+    assert "drova_bot.steam_watcher.healthcheck" in watcher
+    assert "build:" not in compose
+    assert compose.count("platform: linux/amd64") == 2
+    assert "image: ${IMAGE_REPOSITORY:-ghcr.io/xerz/drova-telegram-server-info}" in compose
+    assert "}:${IMAGE_TAG:-latest}" in compose
+    assert "}-steam-watcher:${IMAGE_TAG:-latest}" in compose
