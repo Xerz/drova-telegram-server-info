@@ -11,6 +11,7 @@ chrono-tz = "0.10"
 csv = "1"
 dotenvy = "0.15"
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
+maxminddb = "=0.34.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rust_xlsxwriter = "0.106"

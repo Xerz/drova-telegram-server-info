@@ -130,6 +130,18 @@ pub fn title<'a>(s: &'a Session, catalog: &'a Catalog) -> &'a str {
         .or(s.product_id.as_deref())
         .unwrap_or("Игра неизвестна")
 }
+fn long_session(s: &Session, now: i64) -> bool {
+    s.finished_on.unwrap_or(now).saturating_sub(s.created_on) > 300_000
+}
+
+pub fn session_page(items: &[Session], page: usize, short: bool, now: i64) -> usize {
+    let count = items
+        .iter()
+        .filter(|s| !short || long_session(s, now))
+        .count();
+    page.min(count.saturating_sub(1) / 5)
+}
+
 pub fn lines_for_sessions(
     items: &[Session],
     stations: &[Station],
@@ -140,69 +152,181 @@ pub fn lines_for_sessions(
     short: bool,
     timezone: chrono_tz::Tz,
 ) -> View {
-    let now = Utc::now().timestamp_millis();
-    let filtered: Vec<_> = items
+    render_sessions(
+        items,
+        stations,
+        catalog,
+        limit,
+        selected,
+        page,
+        short,
+        timezone,
+        Utc::now().timestamp_millis(),
+        crate::geoip::GeoIp::configured(),
+    )
+}
+
+/// Bound individual fields while retaining complete HTML entities and UTF-16
+/// characters, so a five-card page can be edited in one Telegram message.
+fn card_field(value: &str, budget: usize) -> String {
+    let mut result = String::new();
+    let mut remaining = budget.saturating_sub(1);
+    for c in value.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        let escaped = html(c.encode_utf8(&mut [0; 4]));
+        let len = escaped.encode_utf16().count();
+        if len > remaining {
+            result.push('…');
+            break;
+        }
+        remaining -= len;
+        result.push_str(&escaped);
+    }
+    result
+}
+
+fn compact_duration(seconds: i64) -> String {
+    match (seconds / 3600, seconds % 3600 / 60, seconds % 60) {
+        (0, 0, s) => format!("{s} с"),
+        (0, m, 0) => format!("{m} мин"),
+        (0, m, s) => format!("{m} мин {s} с"),
+        (h, 0, _) => format!("{h} ч"),
+        (h, m, _) => format!("{h} ч {m} мин"),
+    }
+}
+
+fn local_time(ms: i64, tz: chrono_tz::Tz, pattern: &str) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|t| t.with_timezone(&tz).format(pattern).to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sessions(
+    items: &[Session],
+    stations: &[Station],
+    catalog: &Catalog,
+    limit: u32,
+    selected: Option<&str>,
+    page: usize,
+    short: bool,
+    timezone: chrono_tz::Tz,
+    now: i64,
+    geo: &crate::geoip::GeoIp,
+) -> View {
+    let mut filtered: Vec<_> = items
         .iter()
-        .filter(|s| !short || duration(s, now) > 300)
+        .filter(|s| !short || long_session(s, now))
         .collect();
-    let page = page.min(filtered.len().saturating_sub(1) / 5);
-    let selected = stations
-        .iter()
-        .find(|x| Some(x.uuid.as_str()) == selected)
-        .map(|x| x.name.as_str())
-        .unwrap_or("все станции");
+    filtered.sort_by(|a, b| b.created_on.cmp(&a.created_on));
+    let total = filtered.len();
+    let page = page.min(total.saturating_sub(1) / 5);
+    let station = |id: &str| {
+        stations
+            .iter()
+            .find(|s| s.uuid == id)
+            .map(|s| s.name.as_str())
+    };
+    let selected = match selected {
+        Some(id) => station(id).unwrap_or("станция неизвестна"),
+        None => "все станции",
+    };
     let mut text = format!(
         "Последние {limit} сессий · {} · стр. {}",
-        html(selected),
+        card_field(selected, 80),
         page + 1
     );
     if filtered.is_empty() {
         text.push_str("\n\nСессии не найдены.");
     }
+    let mut date = String::new();
     for (i, s) in filtered.into_iter().enumerate().skip(page * 5).take(5) {
-        let name = stations
-            .iter()
-            .find(|x| x.uuid == s.server_id)
-            .map(|x| x.name.as_str())
-            .unwrap_or("станция неизвестна");
-        let masked = s.client_id.as_deref().map(|x| mask(x)).unwrap_or_default();
+        let next_date = local_time(s.created_on, timezone, "%Y-%m-%d");
+        if next_date != date {
+            text.push_str(&format!("\n\n{next_date}"));
+            date = next_date;
+        } else {
+            text.push('\n');
+        }
+        let masked = s
+            .client_id
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(mask)
+            .unwrap_or_else(|| "—".into());
         text.push_str(&format!(
-            "\n\n<b>{}. {}</b>\n{}\n<code>{}</code>\n{} · {} мин",
+            "\n<b>{}. {}</b>\n{}\n<code>{}</code>",
             i + 1,
-            html(title(s, catalog)),
-            html(name),
-            html(&masked),
-            stamp_in(s.created_on, timezone),
-            duration(s, now) / 60
+            card_field(title(s, catalog), 90),
+            card_field(station(&s.server_id).unwrap_or("станция неизвестна"), 66),
+            card_field(&masked, 42)
         ));
-        if let Some(feedback) = s.score_text.as_deref().filter(|x| !x.is_empty()) {
-            text.push_str(&format!(
-                "\nОтзыв: {}",
-                html(&feedback.chars().take(180).collect::<String>())
-            ));
+        if let Some((raw, addr)) = s
+            .creator_ip
+            .as_deref()
+            .and_then(|raw| raw.parse().ok().map(|addr| (raw, addr)))
+        {
+            text.push_str(&format!("\nIP: <code>{}</code>", html(raw)));
+            let (city, asn) = geo.names(addr);
+            for name in [city, asn].into_iter().flatten() {
+                text.push_str(" · ");
+                text.push_str(&card_field(name, 60));
+            }
+        }
+        let billing = s.billing_type.as_deref().unwrap_or("").to_ascii_lowercase();
+        let status = s.status.as_deref().unwrap_or("").to_ascii_lowercase();
+        if !billing.is_empty() {
+            let icon = match billing.as_str() {
+                "trial" => "🧪",
+                "prepaid" => "💳",
+                "subscription" => "🔁",
+                _ => "💰",
+            };
+            text.push_str(&format!("\n{icon} {}", card_field(&billing, 22)));
+        }
+        if !status.is_empty() {
+            let icon = match status.as_str() {
+                "active" => "🟢",
+                "finished" => "✅",
+                "aborted" => "⛔",
+                _ => "ℹ️",
+            };
+            text.push_str(if billing.is_empty() { "\n" } else { " · " });
+            text.push_str(&format!("{icon} {}", card_field(&status, 22)));
+        }
+        let finish = s
+            .finished_on
+            .map(|end| local_time(end, timezone, "%H:%M"))
+            .unwrap_or_else(|| "🟢 сейчас".into());
+        text.push_str(&format!(
+            "\n{}–{} ({})",
+            local_time(s.created_on, timezone, "%H:%M"),
+            finish,
+            compact_duration(duration(s, now))
+        ));
+        if let Some(feedback) = s.score_text.as_deref().filter(|v| !v.is_empty()) {
+            text.push_str(&format!("\nОтзыв: {}", card_field(feedback, 170)));
+        } else if let Some(score) = s.score {
+            text.push_str(&format!("\nОтзыв: {score}/5"));
         }
     }
     let nav = if short { "sq" } else { "sg" };
     let mode = if short { "sh" } else { "sr" };
     let toggle = if short {
-        button("Все сессии", "sl")
+        button("Показать все", "sl")
     } else {
-        button("Дольше 5 минут", "sh")
+        button("Скрыть короткие", "sh")
     };
     let mut controls = vec![
         vec![button("Обновить", mode), toggle],
-        vec![button("Выбрать станцию", "sk")],
+        vec![button("Все станции", "sx"), button("Выбрать станцию", "sk")],
     ];
     let mut pages = vec![];
     if page > 0 {
-        pages.push(button("Назад", format!("{nav}|p={}", page - 1)));
+        pages.push(button("← Страница", format!("{nav}|p={}", page - 1)));
     }
-    let total = items
-        .iter()
-        .filter(|s| !short || duration(s, now) > 300)
-        .count();
     if (page + 1) * 5 < total {
-        pages.push(button("Вперед", format!("{nav}|p={}", page + 1)));
+        pages.push(button("Страница →", format!("{nav}|p={}", page + 1)));
     }
     if !pages.is_empty() {
         controls.push(pages);
@@ -229,4 +353,118 @@ pub fn timezone() -> chrono_tz::Tz {
         .ok()
         .and_then(|tz| tz.parse().ok())
         .unwrap_or(chrono_tz::Asia::Yekaterinburg)
+}
+
+#[cfg(test)]
+mod session_card_tests {
+    use super::*;
+
+    #[test]
+    fn cards_use_local_dates_escaped_fields_and_strict_short_filter() {
+        let start = DateTime::parse_from_rfc3339("2026-01-02T18:58:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let card = |created, finished, ip| {
+            serde_json::from_value::<Session>(json!({
+                "uuid":"one","server_id":"station","created_on":created,"finished_on":finished,
+                "product_id":"<game>","creator_ip":ip,"client_id":"unsafe<&123",
+                "billing_type":"prepaid","status":"finished","score_text":"<review>"
+            }))
+            .unwrap()
+        };
+        let cards = [
+            card(start + 300_000, None, Some("192.0.2.1")),
+            card(start, Some(start + 300_001), Some("2001:db8::1")),
+            card(start, Some(start + 300_000), None),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let (city, asn) = crate::geoip::tests::fixture(&temp.path().join("geo"));
+        let geo = crate::geoip::GeoIp::new(Some(&city), Some(&asn));
+        let text = render_sessions(
+            &cards,
+            &[],
+            &Catalog::new(),
+            20,
+            None,
+            0,
+            true,
+            "Asia/Yekaterinburg".parse().unwrap(),
+            start + 601_000,
+            &geo,
+        )
+        .text;
+        for expected in [
+            "2026-01-03",
+            "2026-01-02",
+            "<b>1. &lt;game&gt;</b>",
+            "<b>2. &lt;game&gt;</b>",
+            "<code>192.0.2.1</code>",
+            "<code>2001:db8::1</code>",
+            "Тестоград · Пример &lt;Сеть&gt;",
+            "сейчас",
+            "💳 prepaid",
+            "✅ finished",
+            "&lt;review&gt;",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+        assert!(!text.contains("<b>3."));
+        let absent = render_sessions(
+            &[cards[2].clone()],
+            &[],
+            &Catalog::new(),
+            20,
+            None,
+            0,
+            false,
+            chrono_tz::UTC,
+            start,
+            &geo,
+        );
+        assert!(!absent.text.contains("IP:"));
+    }
+
+    #[test]
+    fn disappeared_page_clamps_and_large_cards_fit_single_edit() {
+        let mut item: Session = serde_json::from_value(json!({
+            "uuid":"one","server_id":"station","created_on":60000,"finished_on":120000,
+            "creator_ip":"2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
+        }))
+        .unwrap();
+        let costly = "<&😀".repeat(900);
+        item.product_id = Some(costly.clone());
+        item.score_text = Some(costly.clone());
+        item.billing_type = Some(costly.clone());
+        item.status = Some(costly.clone());
+        let stations = [Station {
+            uuid: "station".into(),
+            name: costly,
+            status: String::new(),
+            published: None,
+            allow_desktop: None,
+            disable_updates: None,
+            city_name: None,
+        }];
+        let items = vec![item; 6];
+        let render = |page, short| {
+            render_sessions(
+                &items,
+                &stations,
+                &Catalog::new(),
+                20,
+                Some("station"),
+                page,
+                short,
+                chrono_tz::UTC,
+                120000,
+                &crate::geoip::GeoIp::default(),
+            )
+        };
+        let first = render(0, false).text;
+        assert!(first.contains("<b>5.") && !first.contains("<b>6."));
+        assert!(first.encode_utf16().count() < 3900);
+        let last = render(10, false).text;
+        assert!(last.contains("стр. 2") && last.contains("<b>6.") && !last.contains("<b>5."));
+        assert!(render(4, true).text.contains("Сессии не найдены."));
+    }
 }

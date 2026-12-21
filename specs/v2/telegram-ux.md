@@ -52,23 +52,35 @@
 ## Sessions
 
 - Header: `Последние {limit} сессий · {station_or_all} · стр. {page}`.
-- Render at most five sessions per page.
+- Render at most five sessions per page. Number them continuously across pages.
 - Drova sessions API has no offset/cursor; every page callback must make a fresh request.
-- If requested page is out of range after filtering, render the nearest existing page.
-- Group by date.
+- If the requested page is out of range after filtering, render the nearest existing page.
+- Show a clear empty state on page 1. Group sessions by date in the profile timezone.
 - Per session line group:
-  - bold numbered game title;
-  - station name when all stations selected;
-  - masked/short client id in monospace;
-  - separate IP/location line as `IP: {creator_ip} · {city} · {provider}` when IP is
-    present, independently omitting unknown city or ASN provider organization;
-  - start-finish as `HH:MM-HH:MM` and compact duration;
-  - billing/status with emoji labels;
-  - feedback if present.
-- Buttons: `Обновить`, optional `Назад`/`Вперед`, `Скрыть короткие` or `Показать все`,
-  plus `Все станции` and `Выбрать станцию`. Station selection opens a paginated picker,
-  persists the choice and returns directly to refreshed sessions while preserving full/short
-  mode.
+  - bold numbered game title, station, and short client ID in monospace;
+  - optional IP line, only in the authenticated owner's private session view;
+  - local start and end times (or `сейчас` while active) and compact elapsed time;
+  - billing and status with emoji labels, and feedback when present.
+- Enrich IP locally only, using the optional City and ASN databases configured through
+  `GEOLITE_CITY_DB` and `GEOLITE_ASN_DB`. Prefer the Russian city, then English.
+  When one lookup is unavailable, keep the other; when neither resolves, show only the IP.
+  Skip the line if there is no IP. Escape dynamic values. Do not expose full IP in
+  `/current`, errors, logs, shared chats, or to another user.
+- Buttons: `Обновить`, `← Страница` and `Страница →` when applicable,
+  `Скрыть короткие` or `Показать все`, `Все станции` and `Выбрать станцию`.
+  Short mode includes only sessions strictly longer than five minutes.
+- The station picker preserves the caller's filter. A choice persists the station and
+  returns to the refreshed list in the same filter. Back without a choice restores the
+  previous page, filter and station without writing a preference.
+
+## Inline navigation
+
+- Put one separate `Назад` button at the bottom of nested screens. Edit the same
+  message when returning to the previous screen, including the main menu.
+- Scope navigation to the author, chat and message. A stale or foreign callback cannot
+  change state or reapply a side effect. Refresh and page changes replace the current
+  screen rather than adding history. Back restores a screen, not an action.
+- Keep an old screen recoverable if updating it fails. Distinguish page controls from Back.
 
 ## Current Dashboard
 
