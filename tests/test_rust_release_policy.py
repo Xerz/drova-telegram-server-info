@@ -37,6 +37,8 @@ def images(digits: str = "12") -> dict[str, str]:
         "rust-bot/src/store.rs",
         "scripts/rust_release_policy.py",
         "rust-watcher/src/store.rs",
+        "rust-watcher/src/metadata.rs",
+        "rust-watcher/src/xml.rs",
         "rust-bot/.cargo/config.toml",
         "docs/unexpected",
         "rust-bot/src/../main.rs",
@@ -78,7 +80,9 @@ def test_mac_authority_expiry_and_exact_release(tmp_path: Path) -> None:
     ticket = policy.issue(42, candidate(), images(), images("34"), "f" * 64, True, now=100)
     output = tmp_path / "request.json"
     output.write_bytes(policy.encode(ticket))
-    sig = policy.sign(output, key, now=103)
+    reviewed = output.read_bytes()
+    output.write_bytes(policy.encode(dict(ticket, pr=43)))
+    sig = policy.sign(output, key, reviewed, now=103)
     policy.authorize(ticket, signers, sig, now=110)
     for field, value in (
         ("config", "a" * 64),

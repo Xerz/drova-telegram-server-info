@@ -30,8 +30,6 @@ APP = {
     "rust-bot/src/geoip.rs",
     "rust-bot/src/navigation.rs",
     "rust-bot/tests/contract.rs",
-    "rust-watcher/src/metadata.rs",
-    "rust-watcher/src/xml.rs",
     "specs/v2/telegram-ux.md",
     "specs/v2/tests.md",
 }
@@ -166,8 +164,8 @@ def issue(
     return ticket
 
 
-def sign(request: Path, key: Path, *, now: int) -> Path:
-    raw = request.read_bytes()
+def sign(request: Path, key: Path, raw: bytes, *, now: int) -> Path:
+    """Sign only the bytes the owner reviewed. Never reopen the input here."""
     ticket = json.loads(raw)
     validate(ticket, now)
     require(ticket["manual"] and raw == encode(ticket))
@@ -229,7 +227,8 @@ if __name__ == "__main__":
     parser.add_argument("request", type=Path)
     parser.add_argument("--key", required=True, type=Path)
     args = parser.parse_args()
-    preview = json.loads(args.request.read_bytes())
+    reviewed = args.request.read_bytes()
+    preview = json.loads(reviewed)
     validate(preview, int(time.time()))
     print(json.dumps(preview, indent=2, ensure_ascii=True))
     if (
@@ -237,5 +236,4 @@ if __name__ == "__main__":
         != preview["candidate"]["head"]
     ):
         raise SystemExit(1)
-    require(args.request.read_bytes() == encode(preview))
-    print(sign(args.request, args.key, now=int(time.time())))
+    print(sign(args.request, args.key, reviewed, now=int(time.time())))

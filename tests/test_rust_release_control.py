@@ -220,3 +220,31 @@ def test_controller_requires_approval_and_rechecks_after_merge(
     with pytest.raises((ValueError, FileNotFoundError)):
         app2.test()
     assert events[-1] != "success"
+
+
+@pytest.mark.parametrize(("fail_at", "result"), [(1, "blocked"), (2, "rolled-back")])
+def test_expiry_before_drain_or_start(tmp_path: Path, fail_at: int, result: str) -> None:
+    pair = Pair()
+    count = 0
+
+    def guard() -> None:
+        nonlocal count
+        count += 1
+        if count == fail_at:
+            raise ValueError("expired")
+
+    state = control.switch(
+        tmp_path / "journal",
+        pair,
+        OLD,
+        NEW,
+        pair.check,
+        pair.backup,
+        pair.compatible,
+        pair.check,
+        reauthorize=guard,
+    )
+    assert state == result
+    assert pair.active == OLD
+    assert pair.events.count("stop") == fail_at - 1
+    assert pair.events.count("start") == fail_at - 1

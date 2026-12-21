@@ -79,6 +79,7 @@ def switch(
     compatibility: Callable[[], None],
     check: Callable[[], None],
     *,
+    reauthorize: Callable[[], None] | None = None,
     never_started: type[Exception] | None = None,
 ) -> str:
     """One attempt. Never rewind live databases or retry an ambiguous operation."""
@@ -94,6 +95,8 @@ def switch(
         mark("preflight")
         preflight()
         runtime.ready(old)
+        if reauthorize:
+            reauthorize()
     except Exception:
         return mark("blocked")
     try:
@@ -106,6 +109,8 @@ def switch(
         mark("backup")
         backup()
         mark("starting")
+        if reauthorize:
+            reauthorize()
         attempted = True
         runtime.start(new)
     except Exception as exc:
@@ -351,6 +356,7 @@ class Controller:
         self.protected()
         ticket = read(self.request)
         self.verify(ticket)
+        require(not (self.root / "consumed" / ticket["nonce"]).exists())
         c = ticket["candidate"]
         require(github.discover(self.client, self.pr) == c)
         require(ticket["manual"] or not manual(self.client, c))
@@ -417,7 +423,7 @@ class Controller:
 
         def backup() -> None:
             self.stores.backup(folder / "backup", old)
-            self.verify(ticket)
+            self.protected()
             require(github.merged(self.client, self.pr, c))
 
         def postflight() -> None:
@@ -433,6 +439,7 @@ class Controller:
             backup,
             lambda: self.stores.verify(old),
             postflight,
+            reauthorize=lambda: self.verify(ticket),
             never_started=NeverStarted,
         )
         if state == "healthy":
