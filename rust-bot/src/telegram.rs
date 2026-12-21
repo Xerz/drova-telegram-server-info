@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use drova_telegram_rust::release::Effects;
 use drova_telegram_rust::view::View;
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
@@ -8,9 +9,10 @@ pub struct Telegram {
     pub base: Url,
     pub http: Client,
     token: String,
+    pub effects: Effects,
 }
 impl Telegram {
-    pub fn new(base: Url, http: Client, token: String) -> Result<Self> {
+    pub fn new(base: Url, http: Client, token: String, effects: Effects) -> Result<Self> {
         let Some((id, secret)) = token.split_once(':') else {
             bail!("invalid TELEGRAM_BOT_TOKEN")
         };
@@ -23,7 +25,12 @@ impl Telegram {
         {
             bail!("invalid TELEGRAM_BOT_TOKEN")
         }
-        Ok(Self { base, http, token })
+        Ok(Self {
+            base,
+            http,
+            token,
+            effects,
+        })
     }
     fn url(&self, action: &str) -> Result<Url> {
         Ok(self.base.join(&format!("/bot{}/{action}", self.token))?)
@@ -45,14 +52,26 @@ impl Telegram {
             .context("missing Telegram result")?)
     }
     pub async fn call(&self, action: &str, body: &Value) -> Result<Value> {
-        let r = self
-            .http
-            .post(self.url(action)?)
-            .json(body)
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("Telegram transport unavailable"))?;
-        Self::result(r).await
+        let request = self.http.post(self.url(action)?).json(body);
+        self.request(action, request).await
+    }
+    async fn request(&self, action: &str, request: reqwest::RequestBuilder) -> Result<Value> {
+        self.effects.check()?;
+        let delivery = matches!(action, "sendMessage" | "editMessageText" | "sendDocument");
+        let response = request.send().await;
+        let rejected = response.as_ref().is_ok_and(|r| {
+            r.status().is_client_error() && r.status() != reqwest::StatusCode::REQUEST_TIMEOUT
+        });
+        let result = match response {
+            Ok(response) => Self::result(response).await,
+            Err(_) => Err(anyhow::anyhow!("Telegram transport unavailable")),
+        };
+        if delivery && !rejected && !result.as_ref().is_ok_and(|v| v.is_object() || v == true) {
+            // A transport failure is not proof that Telegram rejected the send.
+            self.effects.ambiguous();
+            self.effects.check()?;
+        }
+        result
     }
     pub async fn send_html(&self, chat: i64, text: &str) -> Result<()> {
         self.call(
@@ -92,7 +111,12 @@ impl Telegram {
                 if i + 1 == n {
                     p["reply_markup"] = keyboard.clone();
                 }
-                self.call("sendMessage", &p).await?;
+                if let Err(error) = self.call("sendMessage", &p).await {
+                    if i != 0 {
+                        self.effects.ambiguous();
+                    }
+                    return Err(error);
+                }
             }
             return Ok(());
         }
@@ -103,6 +127,7 @@ impl Telegram {
             if self.call("editMessageText", &p).await.is_ok() {
                 return Ok(());
             }
+            self.effects.check()?;
             p.as_object_mut().unwrap().remove("message_id");
         }
         self.call("sendMessage", &p).await?;
@@ -115,14 +140,8 @@ impl Telegram {
                 "document",
                 multipart::Part::bytes(bytes).file_name(name.to_owned()),
             );
-        let r = self
-            .http
-            .post(self.url("sendDocument")?)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("Telegram document delivery failed"))?;
-        Self::result(r).await?;
+        let request = self.http.post(self.url("sendDocument")?).multipart(form);
+        self.request("sendDocument", request).await?;
         Ok(())
     }
 }

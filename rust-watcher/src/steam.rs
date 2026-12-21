@@ -161,6 +161,7 @@ impl Session {
             .env_remove("STEAM_WATCHER_TOKEN")
             .env_remove("EPIC_CLIENT_ID")
             .env_remove("EPIC_CLIENT_SECRET")
+            .env_remove("RUST_RELEASE_STATE_FILE")
             .spawn()?;
         Ok(Self {
             child,

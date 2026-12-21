@@ -13,10 +13,7 @@ fn replay_platform_snapshot() -> Result<()> {
     conn.execute_batch(LEGACY_DDL)?;
     conn.execute_batch(OBJECT_DDL)?;
     conn.execute("ATTACH DATABASE ? AS source", [uri.as_str()])?;
-    ensure!(
-        conn.is_readonly(rusqlite::DatabaseName::Attached("source"))?,
-        "expected read-only backup"
-    );
+    ensure!(conn.is_readonly("source")?, "expected read-only backup");
     conn.execute_batch(
         "INSERT INTO main.watcher_meta SELECT * FROM source.watcher_meta;
          INSERT INTO main.update_objects SELECT * FROM source.update_objects;
@@ -24,7 +21,7 @@ fn replay_platform_snapshot() -> Result<()> {
          INSERT INTO main.update_journal SELECT * FROM source.update_journal;
          DETACH DATABASE source;",
     )?;
-    let mut store = Store(conn);
+    let mut store = Store(conn, None);
     let stream = meta(&store.0)?.0;
     let tail: i64 =
         store

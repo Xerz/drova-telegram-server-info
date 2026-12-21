@@ -1,3 +1,4 @@
+use crate::release::Effects;
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
@@ -74,6 +75,7 @@ pub struct Drova<'a> {
     pub base: &'a Url,
     pub http: &'a Client,
     pub token: String,
+    pub effects: Effects,
 }
 impl Drova<'_> {
     async fn transmit(
@@ -84,6 +86,7 @@ impl Drova<'_> {
         body: Option<&Value>,
         auth: bool,
     ) -> Result<reqwest::Response> {
+        self.effects.check()?;
         let url = self.base.join(path).context("invalid Drova request path")?;
         if url.origin() != self.base.origin() {
             bail!("unsafe Drova request URL")
@@ -123,8 +126,8 @@ impl Drova<'_> {
                         && !renewed
                         && attempt < 2 =>
                 {
-                    let renewed_response = self
-                        .transmit(
+                    let body = self
+                        .mutation(
                             Method::POST,
                             "/token-verifier/renewProxyToken",
                             &[],
@@ -132,12 +135,13 @@ impl Drova<'_> {
                             false,
                         )
                         .await?;
-                    let body = Self::decode(renewed_response).await?;
                     self.token = body["proxyToken"]
                         .as_str()
                         .filter(|s| !s.is_empty())
-                        .context("invalid renewal response")?
+                        .context("invalid renewal response")
+                        .inspect_err(|_| self.effects.ambiguous())?
                         .to_owned();
+                    self.effects.renewing(true);
                     renewed = true;
                 }
                 Ok(r)
@@ -161,7 +165,29 @@ impl Drova<'_> {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
-        Self::decode(self.transmit(method, path, &[], body, true).await?).await
+        self.mutation(method, path, &[], body, true).await
+    }
+    // The promocode endpoint is a GET, so HTTP method alone cannot select this guard.
+    async fn mutation(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        auth: bool,
+    ) -> Result<Value> {
+        let result = match self.transmit(method, path, query, body, auth).await {
+            Ok(response) => Self::decode(response).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &result
+            && !error
+                .downcast_ref::<Rejected>()
+                .is_some_and(|e| e.0.is_client_error() && e.0 != StatusCode::REQUEST_TIMEOUT)
+        {
+            self.effects.ambiguous();
+        }
+        result
     }
     pub async fn account(&mut self) -> Result<Account> {
         let a: Account =

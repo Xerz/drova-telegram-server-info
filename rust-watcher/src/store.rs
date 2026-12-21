@@ -157,7 +157,9 @@ fn from_ts(time: f64) -> Result<String> {
     Ok(iso(time))
 }
 
-pub struct Store(Connection);
+mod readiness;
+
+pub struct Store(Connection, Option<readiness::Progress>);
 
 impl Store {
     pub fn open(path: &Path, enabled: &BTreeSet<String>) -> Result<Self> {
@@ -238,7 +240,7 @@ impl Store {
         tx.prepare("SELECT seq,payload FROM update_journal")?;
         tx.prepare("SELECT id,payload FROM provider_status")?;
         tx.commit()?;
-        Ok(Self(conn))
+        Ok(Self(conn, None))
     }
 
     fn snapshot_uri(path: &Path) -> Result<url::Url> {
@@ -283,7 +285,7 @@ impl Store {
         let (stream, _, _) = meta(&conn)?;
         ensure!(Uuid::parse_str(&stream).is_ok(), "invalid watcher stream");
         validate_active(&conn, None)?;
-        let store = Self(conn);
+        let store = Self(conn, None);
         store.games()?;
         store.events(None, 1)?;
         Ok(())
@@ -298,9 +300,11 @@ impl Store {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(query);
+        let mut removed = Vec::new();
         for id in previous {
             if !active.contains(id.as_str()) {
-                tx.execute("UPDATE update_objects SET active=0 WHERE id=?", [id])?;
+                tx.execute("UPDATE update_objects SET active=0 WHERE id=?", [&id])?;
+                removed.push(id);
             }
         }
         for mut obj in objects {
@@ -323,6 +327,12 @@ impl Store {
             save_status(&tx, &provider, &status)?;
         }
         tx.commit()?;
+        if let Some(progress) = &mut self.1 {
+            progress.catalog_failed = false;
+            for id in removed {
+                progress.observed.remove(&id);
+            }
+        }
         Ok(())
     }
 
@@ -357,7 +367,9 @@ impl Store {
             "invalid Steam build ID"
         );
         let tx = self.0.transaction()?;
-        if let Some(mut object) = lookup(&tx, id)? {
+        let current = lookup(&tx, id)?;
+        let active = current.is_some();
+        if let Some(mut object) = current {
             if let Some(old) = object.buildid.as_ref().filter(|old| *old != build) {
                 let (stream_id, _, _) = meta(&tx)?;
                 tx.execute("INSERT INTO update_journal(payload) VALUES('{}')", [])?;
@@ -384,6 +396,12 @@ impl Store {
             save_object(&tx, &object)?;
         }
         tx.commit()?;
+        if active && let Some(progress) = &mut self.1 {
+            progress
+                .observed
+                .insert(id.to_owned(), std::time::Instant::now());
+            progress.storage_failed = false;
+        }
         Ok(())
     }
 
@@ -396,6 +414,11 @@ impl Store {
             }
         }
         tx.commit()?;
+        if let Some(progress) = &mut self.1 {
+            for obj in objects {
+                progress.observed.remove(&obj.id);
+            }
+        }
         Ok(())
     }
 
@@ -499,7 +522,9 @@ impl Store {
         let mut query = self
             .0
             .prepare("SELECT payload FROM update_journal WHERE seq>? ORDER BY seq LIMIT ?")?;
-        let rows = query.query_map(params![position, limit + 1], |r| r.get::<_, String>(0))?;
+        let rows = query.query_map(params![position, i64::try_from(limit)? + 1], |r| {
+            r.get::<_, String>(0)
+        })?;
         let mut events = Vec::new();
         let mut has_more = false;
         for row in rows {

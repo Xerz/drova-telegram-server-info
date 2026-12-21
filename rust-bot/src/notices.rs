@@ -421,11 +421,17 @@ impl App {
         let subscriptions = self.store.enabled_notices()?;
         let mut feedback = std::collections::BTreeMap::new();
         for sub in &subscriptions {
+            if self.telegram.effects.stop_notices() {
+                return Ok(());
+            }
             if sub.kind == "games" {
                 let Some(watch) = &self.watcher else { continue };
                 let mut cursor = sub.cursor.clone();
                 let mut reset = false;
                 for _ in 0..20 {
+                    if self.telegram.effects.stop_notices() {
+                        return Ok(());
+                    }
                     let page = match watch.events_page(cursor.as_deref()).await {
                         Ok(page) => page,
                         Err(err) => {
@@ -481,6 +487,9 @@ impl App {
         let mut grouped = std::collections::BTreeMap::new();
         let mut blocked = std::collections::BTreeSet::new();
         for item in queue {
+            if self.telegram.effects.stop_notices() {
+                return Ok(());
+            }
             if item.kind == "games" && self.watcher.is_none() {
                 continue;
             }
@@ -501,6 +510,9 @@ impl App {
                 blocked.insert((item.chat, item.kind.clone()));
                 continue;
             }
+            if self.telegram.effects.stop_notices() {
+                return Ok(());
+            }
             let sent = if item.exact {
                 self.telegram.send_html(item.target, &item.text).await
             } else {
@@ -509,8 +521,11 @@ impl App {
                     .await
             };
             if sent.is_ok() {
-                self.store.sent(&item)?;
+                self.store
+                    .sent(&item)
+                    .inspect_err(|_| self.telegram.effects.ambiguous())?;
             } else {
+                self.telegram.effects.check()?;
                 self.store.retry(&item, now)?;
                 blocked.insert((item.chat, item.kind.clone()));
             }
@@ -520,6 +535,9 @@ impl App {
                 continue;
             }
             for chunk in items.chunks(10) {
+                if self.telegram.effects.stop_notices() {
+                    return Ok(());
+                }
                 let content = format!(
                     "Обновления игр:\n{}",
                     chunk
@@ -530,9 +548,12 @@ impl App {
                 );
                 if self.telegram.show(chat, None, content.into()).await.is_ok() {
                     for item in chunk {
-                        self.store.sent(item)?;
+                        self.store
+                            .sent(item)
+                            .inspect_err(|_| self.telegram.effects.ambiguous())?;
                     }
                 } else {
+                    self.telegram.effects.check()?;
                     for item in chunk {
                         self.store.retry(item, now)?;
                     }

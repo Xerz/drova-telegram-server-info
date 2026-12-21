@@ -580,12 +580,14 @@ impl App {
             base: &self.base,
             http: &self.http,
             token: token.to_owned(),
+            effects: self.telegram.effects.clone(),
         }
     }
     pub(crate) fn save_renewed(&self, chat: i64, old: &str, current: &str) -> Result<()> {
         if old != current {
             self.store.renew(chat, old, current)?;
         }
+        self.telegram.effects.renewing(false);
         Ok(())
     }
     pub(crate) async fn products(client: &mut Drova<'_>) -> Result<Catalog> {
@@ -657,6 +659,7 @@ impl App {
                 let catalog = Self::products(&mut client).await?;
                 let stations = client.stations(&owner).await?;
                 self.store.connect(chat, &owner, &client.token)?;
+                self.telegram.effects.renewing(false);
                 self.catalog = catalog;
                 self.pending.retain(|_, p| p.chat != chat);
                 self.channel_drafts.remove(&chat);

@@ -486,10 +486,13 @@ impl Store {
         Ok(())
     }
     pub fn sent(&self, notice: &QueuedNotice) -> Result<()> {
-        self.connection.execute(
+        let changed = self.connection.execute(
             "UPDATE notice_events SET body=NULL WHERE chat_id=? AND kind=? AND event_key=?",
             params![notice.chat, notice.kind, notice.key],
         )?;
+        if changed != 1 {
+            bail!("notice acknowledgement was not recorded");
+        }
         Ok(())
     }
 }

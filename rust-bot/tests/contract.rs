@@ -113,7 +113,7 @@ fn does_not_open_an_existing_python_database() {
     let key = fernet::Fernet::generate_key();
     assert!(drova_telegram_rust::store::Store::open(&path, &key).is_err());
     let existing = rusqlite::Connection::open(&path).unwrap();
-    let tables: usize = existing
+    let tables: i64 = existing
         .query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type='table'",
             [],

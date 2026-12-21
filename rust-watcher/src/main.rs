@@ -6,6 +6,7 @@ mod metadata;
 #[cfg(test)]
 mod platform_tests;
 mod registry;
+mod release;
 mod steam;
 mod store;
 mod xml;
@@ -18,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use chrono::Utc;
 use metadata::Metadata;
+use release::{Reason, Release};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -60,13 +62,7 @@ struct Settings {
     catalog_interval: Duration,
 }
 impl Settings {
-    fn from_env() -> Result<Self> {
-        let providers = registry::parse_providers(&env_or("UPDATE_PROVIDERS", "steam"))?;
-        let api_token = env_or("STEAM_WATCHER_TOKEN", "");
-        ensure!(
-            !api_token.trim().is_empty() && api_token.bytes().all(|b| (0x20..0x7f).contains(&b)),
-            "STEAM_WATCHER_TOKEN must be a nonempty ASCII bearer token"
-        );
+    fn database() -> Result<PathBuf> {
         let db_url = env_or(
             "STEAM_DATABASE_URL",
             "sqlite+aiosqlite:////data/steam_watcher.sqlite3",
@@ -78,6 +74,16 @@ impl Settings {
         ensure!(
             db.starts_with('/') && !db.contains(['?', '#']),
             "unsupported STEAM_DATABASE_URL; use a plain absolute SQLite path"
+        );
+        Ok(db.into())
+    }
+
+    fn from_env() -> Result<Self> {
+        let providers = registry::parse_providers(&env_or("UPDATE_PROVIDERS", "steam"))?;
+        let api_token = env_or("STEAM_WATCHER_TOKEN", "");
+        ensure!(
+            !api_token.trim().is_empty() && api_token.bytes().all(|b| (0x20..0x7f).contains(&b)),
+            "STEAM_WATCHER_TOKEN must be a nonempty ASCII bearer token"
         );
         let api_port: u16 = env_or("STEAM_API_PORT", "8080")
             .parse()
@@ -108,7 +114,7 @@ impl Settings {
             .into_iter()
             .find(|p| !p.trim().is_empty());
         Ok(Self {
-            db: db.into(),
+            db: Self::database()?,
             providers,
             bind: (env_or("STEAM_API_HOST", "0.0.0.0"), api_port),
             api_token,
@@ -153,7 +159,11 @@ impl Api {
             let mut store = store
                 .lock()
                 .map_err(|_| anyhow::anyhow!("watcher storage lock poisoned"))?;
-            f(&mut store)
+            let result = f(&mut store);
+            if result.is_err() {
+                store.storage_failed();
+            }
+            result
         })
         .await?
     }
@@ -321,13 +331,24 @@ async fn read_catalog(
     bail!("catalog unavailable ({last_status:?})")
 }
 async fn refresh_catalog(api: &Api, http: &Client, url: &Url, enabled: &BTreeSet<String>) -> bool {
-    if let Ok(objects) = read_catalog(http, url, enabled).await
-        && api
-            .db(move |s| s.replace_catalog(objects, Utc::now()))
-            .await
-            .is_ok()
-    {
-        return true;
+    match read_catalog(http, url, enabled).await {
+        Ok(objects) => {
+            if api
+                .db(move |s| s.replace_catalog(objects, Utc::now()))
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        Err(_) => {
+            let _ = api
+                .db(|s| {
+                    s.catalog_failed();
+                    Ok(())
+                })
+                .await;
+        }
     }
     eprintln!("update_catalog_unavailable");
     false
@@ -450,7 +471,7 @@ async fn receive_shutdown(
     tokio::select! { _=term.recv()=>{}, _=interrupt.recv()=>{} }
 }
 
-async fn run(settings: Settings) -> Result<()> {
+async fn run(settings: Settings, release: &Release, failure: &mut Reason) -> Result<()> {
     let term = signal(SignalKind::terminate())?;
     let interrupt = signal(SignalKind::interrupt())?;
     // Bind before a migration, so failed port configuration does not modify the store.
@@ -469,11 +490,18 @@ async fn run(settings: Settings) -> Result<()> {
         );
     }
     let http = http.build()?;
-    let store = if env_or("RUST_WATCHER_REQUIRE_PREPARED", "0") == "1" {
+    *failure = Reason::StorageError;
+    let mut store = if env_or("RUST_WATCHER_REQUIRE_PREPARED", "0") == "1" {
         Store::open_prepared(&settings.db, &settings.providers)?
     } else {
         Store::open(&settings.db, &settings.providers)?
     };
+    if release.enabled() {
+        store
+            .track_release(settings.poll)
+            .context("watcher storage check failed")?;
+    }
+    *failure = Reason::Interrupted;
     let api = Api {
         store: Arc::new(Mutex::new(store)),
         bearer: format!("Bearer {}", settings.api_token).into(),
@@ -512,7 +540,7 @@ async fn run(settings: Settings) -> Result<()> {
     }
     let steam_enabled = settings.providers.contains("steam");
     let catalog_api = api.clone();
-    let catalog = tokio::spawn(async move {
+    workers.spawn(async move {
         // Even a failed initial refresh permits polling the previously stored catalog.
         let mut ready = Some(initial_done);
         let mut failures = 0u32;
@@ -533,7 +561,8 @@ async fn run(settings: Settings) -> Result<()> {
     });
     let signal_stop = stop.clone();
     let worker_stop = stop.clone();
-    let provider = tokio::spawn(async move {
+    let steam_store = api.store.clone();
+    let mut provider = tokio::spawn(async move {
         if !steam_enabled || initial_wait.changed().await.is_err() {
             return Ok(());
         }
@@ -542,10 +571,13 @@ async fn run(settings: Settings) -> Result<()> {
             let mut failures = 0u32;
             while !worker_stop.load(Ordering::Relaxed) {
                 let start = Instant::now();
-                match provider_cycle(&api.store, &mut steam, &worker_stop) {
+                match provider_cycle(&steam_store, &mut steam, &worker_stop) {
                     Ok(true) => failures = 0,
                     Ok(false) => failures = failures.saturating_add(1),
                     Err(_) => {
+                        if let Ok(mut store) = steam_store.lock() {
+                            store.storage_failed();
+                        }
                         eprintln!("watcher provider storage failure");
                         failures = failures.saturating_add(1);
                     }
@@ -555,27 +587,83 @@ async fn run(settings: Settings) -> Result<()> {
         })
         .await
     });
-    let failure = tokio::select! {
-        _=receive_shutdown(term, interrupt)=>None,
-        result=&mut server=>Some(result),
-    };
-    signal_stop.store(true, Ordering::Relaxed);
-    catalog.abort();
-    let _ = catalog.await;
-    workers.shutdown().await;
-    let _ = api_stop.send(());
-    provider.await??;
-    match failure {
-        Some(result) => result??,
-        None => {
-            if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut server).await {
-                result??;
-            } else {
-                server.abort();
+    let shutdown = receive_shutdown(term, interrupt);
+    tokio::pin!(shutdown);
+    let mut pulse = tokio::time::interval(Duration::from_secs(2));
+    pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut server_done = false;
+    let mut steam_done = false;
+    let mut clean = loop {
+        tokio::select! {
+            _ = &mut shutdown => break true,
+            _ = &mut server => {
+                server_done = true;
+                break false;
+            }
+            _ = &mut provider, if steam_enabled => {
+                steam_done = true;
+                break false;
+            }
+            _ = workers.join_next() => break false,
+            _ = pulse.tick(), if release.enabled() => {
+                let reason = api.db(|s| s.readiness()).await.unwrap_or(Reason::StorageError);
+                if release.publish(reason).is_err() {
+                    break false;
+                }
             }
         }
+    };
+    signal_stop.store(true, Ordering::Relaxed);
+    let _ = api_stop.send(());
+    clean &= release.publish(Reason::Stopping).is_ok();
+    workers.abort_all();
+    while let Some(join) = workers.join_next().await {
+        clean &= matches!(join, Err(error) if error.is_cancelled());
+    }
+    if !steam_done {
+        clean &= matches!(provider.await, Ok(Ok(())));
+    }
+    if !server_done {
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
+        if result.is_err() {
+            server.abort();
+            let _ = server.await;
+        }
+        clean &= matches!(result, Ok(Ok(Ok(()))));
+    }
+    ensure!(clean, "watcher shutdown interrupted");
+    if release.enabled() {
+        // Aborting a provider cannot cancel a spawn_blocking SQLite transaction.
+        // Each such job owns a store reference until its work actually ends.
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while Arc::strong_count(&api.store) != 1 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("watcher storage drain timed out")?;
+        *failure = Reason::StorageError;
+        let store = Arc::try_unwrap(api.store)
+            .map_err(|_| anyhow::anyhow!("watcher storage still in use"))?
+            .into_inner()
+            .map_err(|_| anyhow::anyhow!("watcher storage lock poisoned"))?;
+        store
+            .verify_storage()
+            .context("watcher final storage check failed")?;
     }
     Ok(())
+}
+
+async fn service() -> Result<()> {
+    let release = Release::from_env()?;
+    let mut failure = Reason::Interrupted;
+    let result = async { run(Settings::from_env()?, &release, &mut failure).await }.await;
+    release.publish(if result.is_ok() {
+        Reason::Drained
+    } else {
+        failure
+    })?;
+    result
 }
 
 async fn self_check(settings: &Settings) -> Result<()> {
@@ -610,7 +698,7 @@ async fn self_check(settings: &Settings) -> Result<()> {
 async fn main() {
     let result = async {
         match env::args().skip(1).collect::<Vec<_>>().as_slice() {
-            [] => run(Settings::from_env()?).await,
+            [] => service().await,
             [command] if command == "--check-health" => self_check(&Settings::from_env()?).await,
             [command, path] if command == "--check-db" => {
                 Store::check_copy(Path::new(path))
