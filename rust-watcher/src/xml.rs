@@ -1,14 +1,15 @@
 //! Public XML metadata only. Never follow URLs from an application or patch response.
-#[cfg(test)]
-use crate::metadata::MAX_BYTES;
+// The Wargaming/Lesta probe also imports this file as a standalone module.
+#[path = "xml/fields.rs"]
+mod fields;
+#[path = "xml/nte.rs"]
+mod nte;
+
 use crate::{
     metadata::{Metadata, Observation, Result},
-    nte::{NTE_MIRROR, NTE_PRIMARY, parse_nte},
     store::Object,
-    xml_fields::{child, hex_digest, numeric_version, optional, required, xml},
 };
-#[cfg(test)]
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use fields::{child, hex_digest, numeric_version, optional, required, xml};
 use roxmltree::Node;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -140,13 +141,7 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
             "RU",
             &["client", "locale", "sdcontent", "hotfix"],
         ),
-        ("nte", "3000001", "resources", "global") => {
-            let body = match client.get(NTE_PRIMARY, &[]).await {
-                Err("upstream_unavailable") => client.get(NTE_MIRROR, &[]).await?,
-                result => result?,
-            };
-            return parse_nte(&body);
-        }
+        ("nte", "3000001", "resources", "global") => return nte::observe(client).await,
         _ => return Err("unsupported_app"),
     };
     let fields: Vec<_> = parts
@@ -191,12 +186,15 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
 
 #[cfg(test)]
 mod tests {
+    use super::nte::parse_nte;
     use super::*;
+    use crate::metadata::MAX_BYTES;
     use axum::{
         Router,
         http::{HeaderMap, StatusCode, Uri},
         routing::get,
     };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::{
         collections::VecDeque,
         sync::{Arc, Mutex},
@@ -339,6 +337,7 @@ mod tests {
         for xml in [
             NTE.replace(config, "eyJhcHBJZCI6ICIxIn0="),
             NTE.replace(config, "***"),
+            NTE.replace("</ResConfig>", "<unexpected/></ResConfig>"),
             NTE.replace("baseTag", "other"),
             NTE.replace("1.3.10", "0.0"),
             NTE.replace("1.3.10", "110"),
@@ -496,6 +495,8 @@ mod tests {
             ("wargaming", "WGC.EU.PRODUCTION", "game", "eu"),
             ("wargaming", "MK.RU.PRODUCTION", "game", "ru"),
             ("lesta", "WOT.RU.PRODUCTION", "game", "ru"),
+            ("wargaming", "3000001", "resources", "global"),
+            ("nte", "1289", "resources", "global"),
             ("nte", "3000001", "game", "global"),
             ("nte", "3000001", "resources", "cn"),
         ] {

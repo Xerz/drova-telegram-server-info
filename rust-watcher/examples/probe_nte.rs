@@ -3,13 +3,14 @@
 #[path = "../src/epic.rs"]
 mod epic;
 #[allow(dead_code)]
+#[path = "../src/xml/fields.rs"]
+mod fields;
+#[allow(dead_code)]
 #[path = "../src/metadata.rs"]
 mod metadata;
-#[path = "../src/nte.rs"]
-mod nte;
 #[allow(dead_code)]
-#[path = "../src/xml_fields.rs"]
-mod xml_fields;
+#[path = "../src/xml/nte.rs"]
+mod nte;
 
 use metadata::{Metadata, Observation, Result};
 use nte::{NTE_MIRROR, NTE_PRIMARY, parse_nte};

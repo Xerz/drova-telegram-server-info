@@ -1,20 +1,29 @@
 //! Fixed NTE Global Windows resource origins and shared metadata parser.
-use crate::metadata::{Observation, Result};
-use crate::xml_fields::{child, hex_digest, numeric_version, required, xml};
+use super::fields::{child, hex_digest, numeric_version, required, xml};
+use crate::metadata::{Metadata, Observation, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-pub const NTE_PRIMARY: &str =
+pub(super) const NTE_PRIMARY: &str =
     "https://ntecdn2.perfectworld.com/clientRes/publish_PC/Version/Windows/config.xml";
-pub const NTE_MIRROR: &str =
+pub(super) const NTE_MIRROR: &str =
     "https://ntecdn1.perfectworld.com/clientRes/publish_PC/Version/Windows/config.xml";
 
-pub fn parse_nte(body: &[u8]) -> Result<Observation> {
+pub(super) async fn observe(client: &mut Metadata) -> Result<Observation> {
+    let body = match client.get(NTE_PRIMARY, &[]).await {
+        Err("upstream_unavailable") => client.get(NTE_MIRROR, &[]).await?,
+        result => result?,
+    };
+    parse_nte(&body)
+}
+
+pub(super) fn parse_nte(body: &[u8]) -> Result<Observation> {
     let doc = xml(body)?;
     let root = doc.root_element();
     if root.tag_name() != "config".into() || required(root, "Tag")? != "baseTag" {
         return Err("wrong_nte_channel");
     }
     let encoded = child(root, "ResConfig")?
+        .filter(|node| node.children().all(|part| part.is_text()))
         .and_then(|n| n.text())
         .ok_or("wrong_nte_channel")?;
     let data = STANDARD.decode(encoded).map_err(|_| "wrong_nte_channel")?;

@@ -1,7 +1,7 @@
 use crate::metadata::{MAX_BYTES, Result};
 use roxmltree::{Document, Node};
 
-pub(crate) fn xml(body: &[u8]) -> Result<Document<'_>> {
+pub(super) fn xml(body: &[u8]) -> Result<Document<'_>> {
     if body.len() > MAX_BYTES {
         return Err("response_too_large");
     }
@@ -13,7 +13,7 @@ pub(crate) fn xml(body: &[u8]) -> Result<Document<'_>> {
     Document::parse(text).map_err(|_| "invalid_xml")
 }
 
-pub(crate) fn child<'a, 'i>(root: Node<'a, 'i>, name: &str) -> Result<Option<Node<'a, 'i>>> {
+pub(super) fn child<'a, 'i>(root: Node<'a, 'i>, name: &str) -> Result<Option<Node<'a, 'i>>> {
     let mut matches = root.children().filter(|n| n.tag_name() == name.into());
     let node = matches.next();
     if matches.next().is_some() {
@@ -22,7 +22,7 @@ pub(crate) fn child<'a, 'i>(root: Node<'a, 'i>, name: &str) -> Result<Option<Nod
     Ok(node)
 }
 
-pub(crate) fn optional<'a>(root: Node<'a, '_>, name: &str) -> Result<&'a str> {
+pub(super) fn optional<'a>(root: Node<'a, '_>, name: &str) -> Result<&'a str> {
     let Some(node) = child(root, name)? else {
         return Ok("");
     };
@@ -36,19 +36,19 @@ pub(crate) fn optional<'a>(root: Node<'a, '_>, name: &str) -> Result<&'a str> {
     Ok(text)
 }
 
-pub(crate) fn required<'a>(root: Node<'a, '_>, name: &str) -> Result<&'a str> {
+pub(super) fn required<'a>(root: Node<'a, '_>, name: &str) -> Result<&'a str> {
     match optional(root, name)? {
         "" => Err("invalid_xml_field"),
         value => Ok(value),
     }
 }
 
-pub(crate) fn numeric_version(value: &str) -> bool {
+pub(super) fn numeric_version(value: &str) -> bool {
     value
         .split('.')
         .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(crate) fn hex_digest(value: &str, len: usize) -> bool {
+pub(super) fn hex_digest(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
 }

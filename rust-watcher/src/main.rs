@@ -3,7 +3,6 @@ mod epic;
 #[cfg(test)]
 mod lifecycle_tests;
 mod metadata;
-mod nte;
 #[cfg(test)]
 mod platform_tests;
 mod registry;
@@ -11,7 +10,6 @@ mod release;
 mod steam;
 mod store;
 mod xml;
-mod xml_fields;
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::extract::{RawQuery, Request, State};
