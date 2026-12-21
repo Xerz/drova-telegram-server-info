@@ -1,5 +1,69 @@
 # AGENTS.md
 
+## Rust migration rehearsal (local Codex, `rust-port`)
+
+This section applies to migration testing on `rust-port`; the Python implementation section below
+is background for the source system, not a request to scaffold another bot. Test the Python → Rust
+migration of **both** the Telegram bot and Steam watcher as one pair. This is a rehearsal for one
+switch, not a rollout. Use [the cutover runbook](docs/rust-cutover.md) for operational context;
+its maintenance-window commands are **not** test commands.
+
+### Start with the existing offline checks
+
+Use a clean checkout/worktree of `rust-port`. Run from the repository root with Rust/Cargo, Python
+3.12 and uv. Start without a production `.env`, real credentials, production mounts or database
+files. Dependency downloads may require network access; test traffic must use loopback fakes only.
+Run this baseline (shell commands for macOS/Linux; use Linux or WSL2 for any Unix-specific smoke
+test that does not work on your host):
+
+```sh
+uv sync --frozen --dev
+cargo test --locked --manifest-path rust-bot/Cargo.toml
+cargo test --locked --manifest-path rust-watcher/Cargo.toml
+cargo build --locked --manifest-path rust-bot/Cargo.toml
+cargo build --locked --manifest-path rust-watcher/Cargo.toml
+uv run --frozen python scripts/rehearse_rust_import.py \
+  --bot rust-bot/target/debug/drova-telegram-rust \
+  --watcher rust-watcher/target/debug/steam-watcher-rust
+uv run --frozen python rust-bot/tests/notice_smoke.py rust-bot/target/debug/drova-telegram-rust
+uv run --frozen python rust-watcher/tests/smoke.py \
+  rust-watcher/target/debug/steam-watcher-rust rust-bot/target/debug/drova-telegram-rust
+```
+
+With Docker Compose v2 available, also run `uv run --frozen python scripts/check_compose.py`.
+That checks rendered configuration, not container startup. See
+[`rust-candidate.yml`](.github/workflows/rust-candidate.yml) for the other baseline checks.
+Do not claim a Docker rehearsal passed if only the binaries or Compose configuration were checked.
+
+### Prepare additional migration tests before changing implementation
+
+- Extend `scripts/rehearse_rust_import.py` or add tests beside the corresponding Rust crate.
+  Create bot and watcher fixtures with the checked-in Python Alembic migrations; use fresh temp
+  directories and a generated test-only Fernet key. Seed data and create SQLite snapshots with
+  the backup API, not a bare copy of a live WAL database. Keep sealed source copies read-only and
+  prepare the Rust stores in fresh destinations; verify source hashes do not change.
+- **Passing pair:** seed a profile, timezone, encrypted test token, feedback subscriptions and
+  pending multipart delivery. Verify those survive import. Seed a watcher stream with a bot
+  cursor at 41 and an eligible unread Steam event at 42. Check the same stream and restored cursor,
+  one delivery to fake Telegram, ordered continuation and no replay after acknowledged completion
+  and restart. Keep a valid journal gap as a separate positive control.
+- **Fail closed:** cover a wrong effective runtime key, an unsupported schema or provider, a
+  corrupt/mismatched journal payload, and a bot cursor ahead of the watcher or on a foreign stream.
+  Reject stale or mixed rehearsal files separately from cursor checks: a valid final pair can have
+  a backlog. Cover blocked imports such as an unsettled export, active setup draft and unattached
+  game event. Report blocker categories without dumping rows or secrets; do not delete data just
+  to make the import pass. Treat newly specified behavior as unverified until a test covers it.
+- **Finished images:** when Docker is available, test the exact bot/watcher image pair from one
+  revision. Use `--network none` for offline import/check; use an isolated fixture stack with
+  loopback fakes for delivery. Assert actual image IDs, mount paths and watcher write permission
+  for UID 10001, and verify failed checks produce zero Telegram calls. Do not start the production
+  Compose files for rehearsal: a different project name alone does not isolate `container_name`,
+  `.env` and `./data`.
+- Make the result runnable from a fresh checkout: provide one command or a short command block,
+  list prerequisites, use deterministic fixtures/time and bounded waits, and return nonzero for a
+  failed check. Report branch/SHA, commands, results, and what was not run. Do not use real Drova,
+  Telegram or Steam endpoints, copy real databases or secrets, stop services or deploy.
+
 ## Mission
 
 Build the new Drova Telegram bot from scratch using `specs/v2` as the source of truth.
