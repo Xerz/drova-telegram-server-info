@@ -43,6 +43,9 @@ No command handler is considered done without handler tests and renderer tests.
 - Exercise main menu → sessions → station picker → Back → Back on one Telegram message.
   Cover independent messages, cross-user and stale callbacks, refresh without a history entry,
   shifted page bounds, and a persisted station choice without losing the filter.
+- Open menu and confirmation flows through their slash commands, traverse all logical parents
+  in place, and verify cancelling a preview never executes it. Test a retryable navigation
+  failure and a dashboard that exceeds Telegram's single-message limit before bounding.
 - `/sessions` renders city and ASN provider organization independently when available.
 - `/sessions` station switcher for all-stations and one-station modes, preserving short mode.
 - `/current` dashboard with mixed station states.

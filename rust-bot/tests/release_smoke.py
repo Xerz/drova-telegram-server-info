@@ -26,14 +26,14 @@ def command(seq, text):
     }
 
 
-def callback(seq, data):
+def callback(seq, data, message_id=1):
     return {
         "update_id": seq,
         "callback_query": {
             "from": CHAT,
             "id": str(seq),
             "data": data,
-            "message": {"chat": CHAT, "message_id": 1},
+            "message": {"chat": CHAT, "message_id": message_id},
         },
     }
 
@@ -92,8 +92,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
             case.sent.append(action)
             for row in args.get("reply_markup", {}).get("inline_keyboard", []):
                 for button in row:
-                    if button["callback_data"].startswith("ry|"):
-                        case.batches[3] = [callback(3, button["callback_data"])]
+                    if button["text"] == "Подтвердить":
+                        message_id = args.get("message_id", len(case.sent))
+                        case.batches[3] = [callback(3, button["callback_data"], message_id)]
             if case.pause:
                 case.entered.set()
                 if not case.resume.wait(6):

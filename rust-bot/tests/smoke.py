@@ -29,27 +29,32 @@ def command(number, text, actor=OWNER):
     return {"update_id": number, "message": {"message_id": number,
         "chat": {"id": actor, "type": "private"}, "from": {"id": actor}, "text": text}}
 
-def callback(number, value, actor=OWNER):
+def callback(number, value, actor=OWNER, message_id=4):
     return {"update_id": number, "callback_query": {"id": str(number), "data": value,
-        "from": {"id": actor}, "message": {"message_id": 4,
+        "from": {"id": actor}, "message": {"message_id": message_id,
         "chat": {"id": OWNER, "type": "private"}}}}
+
+
+def keyboard_button(label):
+    return next((body["message_id"], b["callback_data"])
+        for name, body in reversed(messages) if name in {"sendMessage", "editMessageText"}
+        for row in body.get("reply_markup", {}).get("inline_keyboard", []) for b in row
+        if b["text"] == label)
+
+
+def confirm_update(number, actor=OWNER):
+    mid, data = keyboard_button("Подтвердить")
+    return callback(number, data, actor=actor, message_id=mid)
+
 
 UPDATE_BATCH = [
     command(1, "/start"), command(2, "/token synthetic-only"),
-    command(3, "/limit 9"), command(4, "/station"), callback(5, "ss|s=foreign"),
-    callback(6, "ss|s=" + STATION), command(7, "/sessions"),
-    command(8, "/export_sessions_csv"), command(9, "/export_product_time"),
-    callback(10, "rd|s=foreign|e=1"), command(11, "/desktop_on"),
+    command(3, "/limit 9"), command(4, "/station"),
 ]
 traffic = []
 messages = []
 complete = threading.Event()
-state = {"allow_desktop": False, "mutations": 0, "api_calls": []}
-def confirmation():
-    return next(b["callback_data"]
-        for name, body in reversed(messages) if name in {"sendMessage","editMessageText"}
-        for row in body.get("reply_markup",{}).get("inline_keyboard",[]) for b in row
-        if b["callback_data"].startswith("ry|"))
+state = {"allow_desktop": False, "mutations": 0, "api_calls": [], "mid": 1000}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -109,15 +114,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 offset=body["offset"]
                 if offset == 0:
                     result = UPDATE_BATCH
+                elif offset == 5:
+                    mid, data = keyboard_button("Игровая <1>")
+                    result = [callback(5, "ss|s=foreign"), callback(6, data, message_id=mid),
+                              command(7, "/sessions"), command(8, "/export_sessions_csv"),
+                              command(9, "/export_product_time"), callback(10, "rd|s=foreign|e=1"),
+                              command(11, "/desktop_on")]
                 elif offset == 12:
                     state["allow_desktop"] = True
-                    result = [callback(12,confirmation()), command(13,"/desktop_off")]
+                    result = [confirm_update(12), command(13,"/desktop_off")]
                 elif offset == 14:
                     state["allow_desktop"] = False
-                    result = [callback(14,confirmation()), command(15,"/desktop_on")]
+                    result = [confirm_update(14), command(15,"/desktop_on")]
                 elif offset == 16:
-                    ticket = confirmation()
-                    result = [callback(16,ticket,101), callback(17,ticket), callback(18,ticket),
+                    result = [confirm_update(16, 101), confirm_update(17), confirm_update(18),
                               command(19,"/logout"), command(20,"/start",101)]
                 else:
                     result = []
@@ -125,6 +135,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     complete.set()
                     time.sleep(.1)
             elif action in {"sendMessage","editMessageText","answerCallbackQuery"}:
+                if action == "sendMessage":
+                    state["mid"] += 1
+                    body["message_id"] = state["mid"]
+                if action != "answerCallbackQuery":
+                    result = {"message_id": body["message_id"]}
                 messages.append((action, body))
             elif action == "setMyCommands":
                 assert [entry["command"] for entry in body["commands"]] == COMMANDS, body

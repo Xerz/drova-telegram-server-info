@@ -81,6 +81,18 @@
   change state or reapply a side effect. Refresh and page changes replace the current
   screen rather than adding history. Back restores a screen, not an action.
 - Keep an old screen recoverable if updating it fails. Distinguish page controls from Back.
+- Slash commands that open menus, details or confirmation screens use the same message-scoped
+  navigation as inline entry. A directly opened screen has its logical parent, or the main menu
+  if it is already top-level. This applies to account screens, station selection/management,
+  game details and updates, feedback settings, and confirmation previews. A text-only result
+  or a document is not a new menu. Back does not reissue a slash-command mutation.
+- Cancel staged confirmations and input flows when leaving their screen. Keep the account,
+  selected station, callback revision and existing operation checks in force after Back and
+  after reopening a screen. A reply keyboard or forwarded-message wizard may accept input in a
+  separate Telegram message; paint the navigable inline screen on its original message.
+- Read-only controls remain retryable after a failed fetch or definitive failed edit. Never
+  replay a mutation on an uncertain acknowledgment. Large inline views must stay within one
+  editable Telegram message; separate page controls from Back.
 
 ## Current Dashboard
 

@@ -3,6 +3,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_budget_preserves_complete_unicode() {
+        let source = format!("<pre>{}tail</pre>", "😀".repeat(3000));
+        let (first, html, page, total) = inline_text(&source, 0);
+        assert!(!html);
+        assert_eq!((page, total), (0, 2));
+        assert!(first.encode_utf16().count() <= 3900);
+        assert!(first.starts_with("Текст 1/2"));
+        assert!(!first.contains("tail"));
+        let (last, _, page, _) = inline_text(&source, 3);
+        assert_eq!(page, 1);
+        assert!(last.ends_with("tail"));
+        assert!(!last.contains("<pre>"));
+    }
+
+    #[test]
+    fn only_mutation_callbacks_are_consumed() {
+        for data in [
+            "mg",
+            "mp|p=2",
+            "gs|g=one",
+            "rd|s=one|e=1",
+            "cr",
+            "fcr",
+            "up",
+        ] {
+            assert!(!consumes_action(data), "{data}");
+        }
+        for data in [
+            "sa",
+            "ss|s=one",
+            "ms|s=one",
+            "ry|d=1",
+            "fm|c=off",
+            "fcb",
+            "fcc|d=xyz",
+        ] {
+            assert!(consumes_action(data), "{data}");
+        }
+    }
+
+    #[test]
     fn picker_back_restores_screen_and_selection_preserves_filter() {
         let original = Screen::Sessions {
             short: true,
@@ -58,7 +99,12 @@ enum Screen {
         station: Option<String>,
     },
     Picker(usize),
-    Read(&'static str),
+    Read(&'static str, String),
+    Management(String),
+    Wizard {
+        text: String,
+        rows: Vec<Vec<view::Button>>,
+    },
     Cached {
         text: String,
         rows: Vec<Vec<view::Button>>,
@@ -72,6 +118,7 @@ enum Action {
     Refresh,
     Back,
     Page(usize),
+    TextPage(usize),
     Toggle,
     Pick,
     Select(Option<String>),
@@ -93,6 +140,57 @@ pub(super) struct Frame {
 }
 
 type Selection = Option<Option<String>>;
+type Layout = Vec<Vec<(String, Action)>>;
+
+fn inline_text(text: &str, requested: usize) -> (String, bool, usize, usize) {
+    if text.encode_utf16().count() <= 3900 {
+        return (text.into(), true, 0, 1);
+    }
+    let plain = crate::telegram::plain_text(text);
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut units = 0;
+    for c in plain.chars() {
+        let n = c.len_utf16();
+        if units + n > 3800 {
+            parts.push(std::mem::take(&mut current));
+            units = 0;
+        }
+        units += n;
+        current.push(c);
+    }
+    if !current.is_empty() || parts.is_empty() {
+        parts.push(current);
+    }
+    let total = parts.len();
+    let index = requested.min(total - 1);
+    let text = if total > 1 {
+        format!("Текст {}/{}\n\n{}", index + 1, total, parts[index])
+    } else {
+        parts.pop().unwrap()
+    };
+    (text, false, index, total)
+}
+
+fn consumes_action(data: &str) -> bool {
+    matches!(
+        data.split('|').next().unwrap_or_default(),
+        "sa" | "ss"
+            | "ms"
+            | "mn"
+            | "fm"
+            | "fcm"
+            | "fcd"
+            | "fcb"
+            | "fcc"
+            | "fcx"
+            | "um"
+            | "ua"
+            | "ur"
+            | "ry"
+            | "rn"
+    )
+}
 
 fn transition(screens: &[Screen], action: &Action) -> Option<(Vec<Screen>, Selection)> {
     let mut next = screens.to_vec();
@@ -100,7 +198,7 @@ fn transition(screens: &[Screen], action: &Action) -> Option<(Vec<Screen>, Selec
     match action {
         Action::Open(screen) => next.push(screen.clone()),
         Action::Refresh => {}
-        Action::Legacy { .. } | Action::Inactive => return None,
+        Action::Legacy { .. } | Action::TextPage(_) | Action::Inactive => return None,
         Action::Back => {
             if next.len() < 2 {
                 return None;
@@ -144,18 +242,172 @@ fn transition(screens: &[Screen], action: &Action) -> Option<(Vec<Screen>, Selec
 }
 
 impl App {
+    pub(super) fn navigation_entry(cmd: &str, args: &str) -> bool {
+        matches!(
+            cmd,
+            "start"
+                | "sessions"
+                | "sessions_short"
+                | "current"
+                | "stations"
+                | "stationsInfo"
+                | "account_menu"
+                | "account"
+                | "usage"
+                | "promocodes"
+                | "promocode"
+                | "station_manage"
+                | "manage"
+                | "games"
+                | "game"
+                | "game_hide"
+                | "game_show"
+                | "game_hide_all"
+                | "publish_choice"
+                | "desktop_choice"
+                | "updates_choice"
+                | "game_mode"
+                | "game_add"
+                | "game_remove"
+                | "feedback_personal_mode"
+                | "feedback_channel_mode"
+                | "feedback_disconnect"
+                | "disabled"
+                | "server_source"
+                | "server_description"
+                | "desktop_on"
+                | "desktop_off"
+                | "updates_on"
+                | "updates_off"
+                | "game_updates"
+                | "feedback_notifications"
+                | "feedback_channel"
+                | "help"
+        ) || (cmd == "station" && args != "all")
+    }
+
     pub(super) async fn open_navigation(&mut self, chat: i64, cmd: &str, args: &str) -> Result<()> {
         let profile = self.store.profile(chat)?;
         let mut screens = vec![Screen::Main];
-        if cmd != "start" {
-            screens.push(Screen::Sessions {
+        let read = |cmd, args: &str| Screen::Read(cmd, args.to_owned());
+        match cmd {
+            "start" => (),
+            "sessions" | "sessions_short" => screens.push(Screen::Sessions {
                 short: cmd == "sessions_short" || args == "short",
                 page: 0,
                 station: profile.station.clone(),
-            });
+            }),
+            "station" => screens.push(read("station", args)),
+            "current" => screens.push(read("current", args)),
+            "station_manage" => screens.extend([read("current", ""), read("station_manage", args)]),
+            "manage" => {
+                screens.extend([read("current", ""), read("station_manage", "")]);
+                screens.push(self.preview_screen(chat, "manage", args).await?);
+            }
+            "account_menu" => screens.push(read("account_menu", args)),
+            "account" | "usage" | "promocodes" | "promocode" => {
+                screens.push(read("account_menu", ""));
+                let name = match cmd {
+                    "account" => "account",
+                    "usage" => "usage",
+                    "promocodes" => "promocodes",
+                    _ => "promocode",
+                };
+                if name == "promocode" {
+                    screens.push(self.preview_screen(chat, name, args).await?);
+                } else {
+                    screens.push(read(name, args));
+                }
+            }
+            "games" | "game" | "game_hide" | "game_show" | "game_hide_all" | "server_source"
+            | "server_description" | "desktop_on" | "desktop_off" | "updates_on"
+            | "updates_off" | "publish_choice" | "desktop_choice" | "updates_choice" => {
+                screens.extend([read("current", ""), read("station_manage", "")]);
+                if let Some(station) = &profile.station {
+                    screens.push(Screen::Management(station.clone()));
+                }
+                let name = match cmd {
+                    "games" => "games",
+                    "game" => "game",
+                    "game_hide" => "game_hide",
+                    "game_show" => "game_show",
+                    "game_hide_all" => "game_hide_all",
+                    "publish_choice" => "publish_choice",
+                    "desktop_choice" => "desktop_choice",
+                    "updates_choice" => "updates_choice",
+                    "server_source" => "server_source",
+                    "server_description" => "server_description",
+                    "desktop_on" => "desktop_on",
+                    "desktop_off" => "desktop_off",
+                    "updates_on" => "updates_on",
+                    _ => "updates_off",
+                };
+                if matches!(name, "game" | "game_hide" | "game_show" | "game_hide_all") {
+                    screens.push(read("games", ""));
+                }
+                if matches!(name, "game_hide" | "game_show" | "game_hide_all") && !args.is_empty() {
+                    screens.push(read("game", args));
+                }
+                if matches!(name, "game" | "games" | "server_source") {
+                    screens.push(read(name, args));
+                } else {
+                    screens.push(self.preview_screen(chat, name, args).await?);
+                }
+            }
+            "stations" | "stationsInfo" => screens.push(read("stations", args)),
+            "disabled" => screens.push(read("disabled", args)),
+            "help" => screens.push(read("help", args)),
+            "game_updates" => screens.push(read("game_updates", args)),
+            "feedback_notifications" => screens.push(read("feedback_notifications", args)),
+            "game_mode" | "game_add" | "game_remove" => {
+                screens.push(self.preview_screen(chat, cmd, args).await?);
+            }
+            "feedback_personal_mode" | "feedback_channel_mode" | "feedback_disconnect" => {
+                screens.push(self.preview_screen(chat, cmd, args).await?);
+            }
+            "feedback_channel" => {
+                screens.push(read("feedback_notifications", ""));
+                if args.is_empty() {
+                    screens.push(read("feedback_channel", ""));
+                } else {
+                    // The explicit numeric command may write once; revisiting it
+                    // via Back only restores a safe screen, never the command.
+                    screens.push(self.preview_screen(chat, "feedback_channel", args).await?);
+                }
+            }
+            _ => return Ok(()),
         }
-        self.render_navigation(chat, None, profile.owner, screens, None)
-            .await
+        let result = self
+            .render_navigation(chat, None, profile.owner, screens, None)
+            .await;
+        if result.is_err() && cmd == "manage" && self.telegram.effects.check().is_ok() {
+            self.store.select(chat, profile.station.as_deref())?;
+        }
+        result
+    }
+
+    async fn preview_screen(&mut self, chat: i64, cmd: &str, args: &str) -> Result<Screen> {
+        let view = match self.handle(chat, cmd, args, 0).await {
+            Ok(Out::Text(view)) => view,
+            Ok(_) => return Err(anyhow::anyhow!("expected inline preview")),
+            Err(error) => Self::navigation_error(&error).into(),
+        };
+        Ok(Screen::Cached {
+            text: view.text,
+            rows: view.rows,
+            station: self.store.profile(chat)?.station,
+        })
+    }
+
+    fn navigation_error(err: &anyhow::Error) -> &'static str {
+        if err
+            .downcast_ref::<Rejected>()
+            .is_some_and(|e| matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
+        {
+            UNAUTHORIZED
+        } else {
+            view::UNAVAILABLE
+        }
     }
 
     pub(super) async fn navigation_callback(
@@ -202,15 +454,44 @@ impl App {
             if Self::station_bound(data) && &profile.station != station {
                 return Ok(());
             }
+            // A previous wizard may still have buttons when another message
+            // owns the draft. Only the live wizard may restart the picker.
+            if data == "fcb"
+                && matches!(frame.screens.last(), Some(Screen::Wizard { .. }))
+                && !self
+                    .valid_channel_draft(chat)?
+                    .is_some_and(|draft| draft.navigation_message == Some(msg))
+            {
+                return Ok(());
+            }
             // Consume the exact action before invoking the legacy handler. Back only
             // restores a snapshot and cannot repeat a mutation or a confirmation.
-            if let Some(active) = self.nav.get_mut(&(chat, msg)) {
+            if consumes_action(data)
+                && let Some(active) = self.nav.get_mut(&(chat, msg))
+            {
                 active.actions[index] = Action::Inactive;
             }
-            let Out::Text(view) = self.handle_callback(chat, data).await? else {
+            if data == "fcb" {
+                return self.open_channel_navigation(chat, msg, frame).await;
+            }
+            let reply = self.handle_callback(chat, data, true).await;
+            let Out::Text(view) = (match reply {
+                Ok(value) => value,
+                // On an unavailable read preserve the previous revision and allow retry.
+                Err(_) if !consumes_action(data) => return Ok(()),
+                Err(err) => return Err(err),
+            }) else {
                 return Ok(());
             };
             let mut screens = frame.screens;
+            if matches!(screens.last(), Some(Screen::Wizard { .. }))
+                && !self.channel_drafts.contains_key(&chat)
+            {
+                screens.pop();
+                return self
+                    .render_navigation(chat, Some(msg), frame.owner, screens, None)
+                    .await;
+            }
             if *replace {
                 screens.pop();
             }
@@ -219,14 +500,115 @@ impl App {
                 rows: view.rows,
                 station: self.store.profile(chat)?.station,
             });
-            return self
+            let result = self
                 .render_navigation(chat, Some(msg), frame.owner, screens, None)
+                .await;
+            if result.is_err() && matches!(data.split('|').next(), Some("ss" | "sa" | "ms" | "mn"))
+            {
+                self.store.select(chat, profile.station.as_deref())?;
+                if let Some(active) = self.nav.get_mut(&(chat, msg)) {
+                    active.actions[index] = action.clone();
+                }
+            }
+            return result;
+        }
+        if let Action::TextPage(page) = action {
+            return self
+                .render_navigation_at(chat, Some(msg), frame.owner, frame.screens, None, *page)
                 .await;
         }
         let Some((screens, selection)) = transition(&frame.screens, action) else {
             return Ok(());
         };
+        if matches!(action, Action::Back) {
+            if matches!(frame.screens.last(), Some(Screen::Wizard { .. }))
+                && self
+                    .channel_drafts
+                    .get(&chat)
+                    .is_some_and(|draft| draft.navigation_message == Some(msg))
+            {
+                self.channel_drafts.remove(&chat);
+                let _ = self.clear_channel_picker(chat).await;
+            }
+            if let Some(Screen::Cached { rows, .. }) = frame.screens.last() {
+                for (_, data) in rows.iter().flatten() {
+                    if let Some(seq) = data
+                        .strip_prefix("ry|d=")
+                        .and_then(|id| id.parse::<u64>().ok())
+                    {
+                        self.pending.remove(&seq);
+                    }
+                }
+            }
+        }
         self.render_navigation(chat, Some(msg), frame.owner, screens, selection)
+            .await
+    }
+
+    async fn open_channel_navigation(
+        &mut self,
+        chat: i64,
+        message: i64,
+        frame: Frame,
+    ) -> Result<()> {
+        let reply = self.begin_channel(chat).await?;
+        let mut screens = frame.screens;
+        if matches!(screens.last(), Some(Screen::Wizard { .. })) {
+            screens.pop();
+        }
+        if let Out::Text(view) = reply {
+            screens.push(Screen::Cached {
+                text: view.text,
+                rows: view.rows,
+                station: self.store.profile(chat)?.station,
+            });
+        } else {
+            if let Some(draft) = self.channel_drafts.get_mut(&chat) {
+                draft.navigation_message = Some(message);
+            }
+            screens.push(Screen::Wizard {
+                text: "Подключение канала отзывов\nВыберите канал на клавиатуре или перешлите сообщение из него.".into(),
+                rows: vec![],
+            });
+        }
+        let result = self
+            .render_navigation(chat, Some(message), frame.owner, screens, None)
+            .await;
+        if result.is_err()
+            && self
+                .channel_drafts
+                .get(&chat)
+                .is_some_and(|draft| draft.navigation_message == Some(message))
+        {
+            self.channel_drafts.remove(&chat);
+            let _ = self.clear_channel_picker(chat).await;
+        }
+        result
+    }
+
+    pub(super) async fn channel_navigation_input(
+        &mut self,
+        chat: i64,
+        message: i64,
+        reply: Out,
+    ) -> Result<()> {
+        let Some(frame) = self.nav.get(&(chat, message)).cloned() else {
+            return Ok(());
+        };
+        let mut screens = frame.screens;
+        if !matches!(screens.last(), Some(Screen::Wizard { .. })) {
+            return Ok(());
+        }
+        screens.pop();
+        if self.channel_drafts.contains_key(&chat)
+            && let Out::Text(view) = reply
+        {
+            screens.push(Screen::Wizard {
+                text: view.text,
+                rows: view.rows,
+            });
+        }
+        self.render_navigation(chat, Some(message), frame.owner, screens, None)
             .await
     }
 
@@ -235,8 +617,21 @@ impl App {
         chat: i64,
         message: Option<i64>,
         owner_at_open: Option<String>,
+        screens: Vec<Screen>,
+        selection: Selection,
+    ) -> Result<()> {
+        self.render_navigation_at(chat, message, owner_at_open, screens, selection, 0)
+            .await
+    }
+
+    async fn render_navigation_at(
+        &mut self,
+        chat: i64,
+        message: Option<i64>,
+        owner_at_open: Option<String>,
         mut screens: Vec<Screen>,
         selection: Selection,
+        text_page: usize,
     ) -> Result<()> {
         let profile = self.store.profile(chat)?;
         if profile.owner != owner_at_open {
@@ -245,33 +640,25 @@ impl App {
         let screen = screens.last_mut().context("missing navigation screen")?;
         let rendered = self.navigation_view(chat, screen, &profile).await;
         let (mut output, layout) = match rendered {
-            Ok(view) => {
-                if let Some(selected) = selection {
-                    if profile.token.is_none() || profile.owner.is_none() {
-                        return Ok(());
-                    }
-                    self.store.select(chat, selected.as_deref())?;
-                }
-                view
-            }
-            // Keep the original picker revision available after a failed validation
-            // or fetch; do not write a preference that was not successfully checked.
-            Err(_) if selection.is_some() => return Ok(()),
-            Err(err) => {
-                let message = if err.downcast_ref::<Rejected>().is_some_and(|e| {
-                    matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                }) {
-                    UNAUTHORIZED
-                } else {
-                    view::UNAVAILABLE
-                };
-                (
-                    View::from(message),
-                    vec![vec![("Обновить".into(), Action::Refresh)]],
-                )
-            }
+            Ok(view) => view,
+            Err(_) if message.is_some() => return Ok(()),
+            Err(err) => (
+                View::from(Self::navigation_error(&err)),
+                vec![vec![("Обновить".into(), Action::Refresh)]],
+            ),
         };
         let mut layout = layout;
+        let (text, html, index, count) = inline_text(&output.text, text_page);
+        let mut text_nav = vec![];
+        if index > 0 {
+            text_nav.push(("← Текст".into(), Action::TextPage(index - 1)));
+        }
+        if index + 1 < count {
+            text_nav.push(("Текст →".into(), Action::TextPage(index + 1)));
+        }
+        if !text_nav.is_empty() {
+            layout.push(text_nav);
+        }
         if screens.len() > 1 {
             layout.push(vec![("Назад".into(), Action::Back)]);
         }
@@ -284,6 +671,14 @@ impl App {
                 row.into_iter()
                     .map(|(label, action)| {
                         let code = format!("nv|{revision}|{}", actions.len());
+                        if let Action::Legacy { data, .. } = &action
+                            && let Some(seq) = data
+                                .strip_prefix("ry|d=")
+                                .and_then(|id| id.parse::<u64>().ok())
+                            && let Some(pending) = self.pending.get_mut(&seq)
+                        {
+                            pending.scoped = true;
+                        }
                         actions.push(action);
                         button(label, code)
                     })
@@ -293,14 +688,22 @@ impl App {
 
         // A navigated screen must stay in the same message: never fall back to sendMessage
         // after an edit failure. Install the new revision only after an acknowledged edit.
-        let mut payload = json!({"chat_id":chat,"text":output.text,"parse_mode":"HTML",
+        let mut payload = json!({"chat_id":chat,"text":text,
             "reply_markup":output.keyboard(),"link_preview_options":{"is_disabled":true}});
+        if html {
+            payload["parse_mode"] = "HTML".into();
+        }
         let result = if let Some(message) = message {
             payload["message_id"] = message.into();
             self.telegram.call("editMessageText", &payload).await?
         } else {
             self.telegram.call("sendMessage", &payload).await?
         };
+        if let Some(selected) = selection {
+            if profile.token.is_some() && profile.owner.is_some() {
+                self.store.select(chat, selected.as_deref())?;
+            }
+        }
         if let Some(msg) = message.or_else(|| result["message_id"].as_i64()) {
             self.nav
                 .retain(|_, frame| frame.created.elapsed() < Duration::from_secs(3600));
@@ -332,20 +735,35 @@ impl App {
         chat: i64,
         screen: &mut Screen,
         profile: &Profile,
-    ) -> Result<(View, Vec<Vec<(String, Action)>>)> {
-        if let Screen::Read(cmd) = screen {
-            let Out::Text(view) = self.handle(chat, cmd, "", 0).await? else {
+    ) -> Result<(View, Layout)> {
+        if let Screen::Read(cmd, args) = screen {
+            let Out::Text(view) = self.handle(chat, cmd, args, 0).await? else {
                 return Ok((View::default(), vec![]));
             };
             let mut rows = Self::legacy_layout(&view.rows, &profile.station);
             if *cmd == "account_menu" {
                 rows = vec![
-                    vec![("Баланс минут".into(), Action::Open(Screen::Read("account")))],
-                    vec![("Статистика".into(), Action::Open(Screen::Read("usage")))],
-                    vec![("Промокоды".into(), Action::Open(Screen::Read("promocodes")))],
+                    vec![(
+                        "Баланс минут".into(),
+                        Action::Open(Screen::Read("account", String::new())),
+                    )],
+                    vec![(
+                        "Статистика".into(),
+                        Action::Open(Screen::Read("usage", String::new())),
+                    )],
+                    vec![(
+                        "Промокоды".into(),
+                        Action::Open(Screen::Read("promocodes", String::new())),
+                    )],
                 ];
             }
             return Ok((view, rows));
+        }
+        if let Screen::Wizard { text, rows } = screen {
+            return Ok((
+                View::from(text.clone()),
+                Self::legacy_layout(rows, &profile.station),
+            ));
         }
         if let Screen::Cached {
             text,
@@ -384,19 +802,19 @@ impl App {
                         )],
                         vec![(
                             "Текущее состояние станций".into(),
-                            Action::Open(Screen::Read("current")),
+                            Action::Open(Screen::Read("current", String::new())),
                         )],
                         vec![(
                             "Меню аккаунта".into(),
-                            Action::Open(Screen::Read("account_menu")),
+                            Action::Open(Screen::Read("account_menu", String::new())),
                         )],
                         vec![(
                             "Обновления игр".into(),
-                            Action::Open(Screen::Read("game_updates")),
+                            Action::Open(Screen::Read("game_updates", String::new())),
                         )],
                         vec![(
                             "Уведомления об отзывах".into(),
-                            Action::Open(Screen::Read("feedback_notifications")),
+                            Action::Open(Screen::Read("feedback_notifications", String::new())),
                         )],
                     ],
                 )),
@@ -503,7 +921,16 @@ impl App {
                     }
                     Ok((view, layout))
                 }
-                Screen::Read(_) | Screen::Cached { .. } => unreachable!(),
+                Screen::Management(id) => {
+                    let st = stations
+                        .iter()
+                        .find(|st| &st.uuid == id)
+                        .context("selected station unavailable")?;
+                    let view = Self::management(st);
+                    let layout = Self::legacy_layout(&view.rows, &Some(id.clone()));
+                    Ok((view, layout))
+                }
+                Screen::Read(..) | Screen::Cached { .. } | Screen::Wizard { .. } => unreachable!(),
             }
         }
         .await;
@@ -511,20 +938,11 @@ impl App {
         result
     }
     fn station_bound(data: &str) -> bool {
+        // Confirm only on the original station. Cancellation (rn) must still
+        // discard this chat's pending request after a different station is selected.
         matches!(
             data.split('|').next().unwrap_or_default(),
-            "mg" | "mx"
-                | "gp"
-                | "gs"
-                | "gh"
-                | "gw"
-                | "gt"
-                | "ga"
-                | "rp"
-                | "rd"
-                | "ru"
-                | "ry"
-                | "rn"
+            "mg" | "mx" | "gp" | "gs" | "gh" | "gw" | "gt" | "ga" | "rp" | "rd" | "ru" | "ry"
         )
     }
 
