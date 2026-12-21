@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 REPO = "Xerz/drova-telegram-server-info"
+REPO_ID = 625133266
 API = f"https://api.github.com/repos/{REPO}"
 MAX_ARTIFACT = 350 * 1024**2
 MAX_METADATA = 16 * 1024**2
@@ -108,7 +109,7 @@ class Client:
                 url, headers={"User-Agent": "drova-release-verifier", "Accept-Encoding": "identity"}
             )
             if api:
-                _require(url.startswith(API + "/"), "api-url")
+                _require(url == API or url.startswith(API + "/"), "api-url")
                 request.add_unredirected_header("Authorization", "Bearer " + _token(self._file))
                 request.add_header("Accept", "application/vnd.github+json")
                 request.add_header("X-GitHub-Api-Version", "2022-11-28")
@@ -122,10 +123,14 @@ class Client:
             raise Blocked("github-unavailable") from None
 
     def get(self, path: str) -> dict[str, Any]:
+        """An empty path reads metadata for this exact repository."""
         _require(
-            re.fullmatch(r"/[A-Za-z0-9_.\-/]+(?:\?[A-Za-z0-9_=&.-]+)?", path)
-            and all(part not in (".", "..") for part in path.partition("?")[0].split("/"))
-            and "//" not in path,
+            path == ""
+            or (
+                re.fullmatch(r"/[A-Za-z0-9_.\-/]+(?:\?[A-Za-z0-9_=&.-]+)?", path)
+                and all(part not in (".", "..") for part in path.partition("?")[0].split("/"))
+                and "//" not in path
+            ),
             "api-url",
         )
         with self._open(API + path, api=True) as response:

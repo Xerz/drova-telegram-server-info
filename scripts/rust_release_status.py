@@ -25,15 +25,28 @@ def verify_protection(client: gh.Reader, app_id: int) -> None:
         status = rule["required_status_checks"]
         checks = status["checks"]
         reviews = rule["required_pull_request_reviews"]
-        bypass = reviews["bypass_pull_request_allowances"]
         count = reviews["required_approving_review_count"]
+        if "bypass_pull_request_allowances" in reviews:
+            gh._require(
+                reviews["bypass_pull_request_allowances"] == {"users": [], "teams": [], "apps": []},
+                "protection",
+            )
+        else:
+            # Classic bypass lists apply only to organization-owned repositories.
+            repo = client.get("")
+            gh._require(
+                gh._number(repo["id"]) == gh.REPO_ID
+                and repo["full_name"] == gh.REPO
+                and repo["owner"]["type"] == "User"
+                and repo["owner"]["login"] == gh.REPO.partition("/")[0],
+                "repository-owner",
+            )
         gh._require(
             rule["enforce_admins"]["enabled"] is True
             and rule["allow_force_pushes"]["enabled"] is False
             and rule["allow_deletions"]["enabled"] is False
             and type(count) is int
             and count >= 0
-            and all(bypass[group] == [] for group in ("users", "teams", "apps"))
             and status["strict"] is True
             and isinstance(checks, list),
             "protection",

@@ -20,6 +20,12 @@ CHECK = "drova/release-gate"
 
 class Protection:
     def __init__(self) -> None:
+        self.repo: dict[str, Any] = {
+            "id": 625133266,
+            "full_name": "Xerz/drova-telegram-server-info",
+            "owner": {"type": "User", "login": "Xerz"},
+        }
+        self.calls: list[str] = []
         self.payload: dict[str, Any] = {
             "required_status_checks": {
                 "strict": True,
@@ -36,13 +42,64 @@ class Protection:
         }
 
     def get(self, path: str) -> dict[str, Any]:
+        self.calls.append(path)
+        if path == "":
+            return self.repo
         assert path == "/branches/main/protection"
         return self.payload
+
+
+def test_missing_bypass_only_for_confirmed_personal_repository() -> None:
+    client = Protection()
+    del client.payload["required_pull_request_reviews"]["bypass_pull_request_allowances"]
+    status.verify_protection(client, APP)
+    assert client.calls == ["/branches/main/protection", ""]
+    with pytest.raises(gh.Blocked):
+        status.verify_protection(client, APP + 1)
+    client.payload["enforce_admins"]["enabled"] = False
+    with pytest.raises(gh.Blocked):
+        status.verify_protection(client, APP)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"owner": {"type": "Organization", "login": "Xerz"}},
+        {"owner": {"type": "User", "login": "someone-else"}},
+        {"owner": {}},
+        {"owner": None},
+        {"id": 625133267},
+        {"id": "625133266"},
+        {"id": 625133266.0},
+        {"full_name": "someone-else/drova-telegram-server-info"},
+        {"full_name": "Xerz/other"},
+    ],
+)
+def test_missing_bypass_rejects_unverified_repository(changes: dict[str, Any]) -> None:
+    client = Protection()
+    del client.payload["required_pull_request_reviews"]["bypass_pull_request_allowances"]
+    client.repo.update(changes)
+    with pytest.raises(gh.Blocked):
+        status.verify_protection(client, APP)
+
+
+def test_missing_bypass_requires_available_repository_metadata() -> None:
+    class Unavailable(Protection):
+        def get(self, path: str) -> dict[str, Any]:
+            if path == "":
+                raise gh.Blocked("github-unavailable")
+            return super().get(path)
+
+    client = Unavailable()
+    del client.payload["required_pull_request_reviews"]["bypass_pull_request_allowances"]
+    with pytest.raises(gh.Blocked, match="github-unavailable"):
+        status.verify_protection(client, APP)
 
 
 def test_only_pinned_source_is_accepted() -> None:
     client = Protection()
     status.verify_protection(client, APP)
+    assert client.calls == ["/branches/main/protection"]
     for app in [APP + 1, 0, -1, True]:
         with pytest.raises(gh.Blocked):
             status.verify_protection(client, app)
@@ -68,6 +125,9 @@ def test_only_pinned_source_is_accepted() -> None:
         ("required_pull_request_reviews", None),
         ("required_pull_request_reviews", {}),
         ("required_pull_request_reviews.bypass_pull_request_allowances", {}),
+        ("required_pull_request_reviews.bypass_pull_request_allowances", None),
+        ("required_pull_request_reviews.bypass_pull_request_allowances", {"users": [], "apps": []}),
+        ("required_pull_request_reviews.bypass_pull_request_allowances.teams", None),
         ("required_pull_request_reviews.bypass_pull_request_allowances.users", [{}]),
         ("required_pull_request_reviews.bypass_pull_request_allowances.apps", [{}]),
         ("required_pull_request_reviews.bypass_pull_request_allowances.teams", [{}]),

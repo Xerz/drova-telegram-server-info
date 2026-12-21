@@ -257,6 +257,25 @@ def client(tmp_path: Path) -> gh.Client:
     return gh.Client(key)
 
 
+def test_repository_metadata_uses_exact_fixed_api_url(
+    client: gh.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests = []
+
+    def send(request: Request, timeout: int) -> Response:
+        assert request.get_method() == "GET"
+        assert (request.get_header("Authorization") or "").startswith("Bearer ")
+        requests.append(request.full_url)
+        return Response(200, b'{"id":625133266}')
+
+    monkeypatch.setattr(client._opener, "open", send)
+    assert client.get("") == {"id": 625133266}
+    for path in ("?owner=another", ".git", "/../other", "x", "//another.invalid"):
+        with pytest.raises(gh.Blocked):
+            client.get(path)
+    assert requests == ["https://api.github.com/repos/Xerz/drova-telegram-server-info"]
+
+
 def test_get_download_and_no_auth_after_redirect(
     tmp_path: Path, client: gh.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
