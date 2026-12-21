@@ -142,3 +142,16 @@ Errors produce safe coverage codes; baseline, append-only journal, cursor and de
 invariants unchanged. No DB migrations. Bot must be upgraded before watcher because
 provider enums and resources_only extend the v2 contract. Production rollback restores
 both coordinated databases, not just old images.
+
+## Registering public metadata adapters
+
+Register each public source as a direct Rust child module in `adapters.rs`
+or, for the existing Wargaming, Lesta and NTE routes, `xml.rs`. Dispatch only
+an admitted Windows target with the expected provider, external ID, kind and
+channel. Reject unsupported targets before any request. Use the same decoder
+for the watcher and the opt-in probe. Keep endpoint selection in code, preserve
+existing fingerprints, and use the bounded metadata transport.
+
+Adding a decoder or a probe does not enroll a new product. New object IDs,
+coverage changes, providers and authentication follow separate admission and
+rollback checks. See the [implementation guide](../../docs/update-sources/registration.md).

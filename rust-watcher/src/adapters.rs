@@ -1,5 +1,9 @@
 //! Public release metadata only. Never fetch the advertised game or launcher files.
-use crate::metadata::{Metadata, Observation, Result, decode_zlib};
+mod bsg;
+mod fields;
+
+use self::fields::{checked_text, checksum, text, version_hash};
+use crate::metadata::{Metadata, Observation, Result};
 use crate::store::Object;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -9,32 +13,6 @@ use url::Url;
 const WUWA_BASE: &str = "https://prod-alicdn-gamestarter.kurogame.com/launcher";
 const WUWA_KEY: &str = "50004_obOHXFrFanqsaIEOmuKroCcbZkQRBC7c";
 const INVALID: &str = "invalid_metadata";
-
-fn checked_text(s: &str) -> Result<&str> {
-    if s.trim().is_empty() || s.chars().count() > 100 || s.bytes().any(|b| b < 32) {
-        return Err(INVALID);
-    }
-    Ok(s)
-}
-
-fn text(value: &Value) -> Result<&str> {
-    checked_text(value.as_str().ok_or(INVALID)?)
-}
-
-fn checksum(raw: &str) -> Result<String> {
-    if !(16..=64).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid_checksum");
-    }
-    Ok(raw.to_ascii_lowercase())
-}
-
-fn version_hash(version: &Value, hash: &Value) -> Result<Observation> {
-    let version = text(version)?;
-    Ok(Observation {
-        fingerprint: format!("{version}:{}", checksum(text(hash)?)?),
-        version: version.into(),
-    })
-}
 
 async fn hoyo(client: &mut Metadata, game: &str) -> Result<Observation> {
     let data = client
@@ -223,25 +201,12 @@ fn battle_versions(raw: &[u8]) -> Result<Observation> {
     result.ok_or("region_missing")
 }
 
-async fn bsg(client: &mut Metadata) -> Result<Observation> {
-    let mut body = client
-        .get(
-            "https://launcher.escapefromtarkov.ru/launcher/GetLauncherDistrib",
-            &[("launcherVersion", "15.0.0.4607"), ("provider", "bsg")],
-        )
-        .await?;
-    // Some BSG servers wrap the JSON in zlib without Content-Encoding.
-    if !body.trim_ascii_start().starts_with(b"{") {
-        body = decode_zlib(&body)?;
-    }
-    let data: Value = serde_json::from_slice(&body).map_err(|_| INVALID)?;
-    if data["err"] != 0 {
-        return Err("upstream_error");
-    }
-    version_hash(&data["data"]["Version"], &data["data"]["hash"])
-}
-
 pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation> {
+    // A public decoder can be shared with a probe before its target is admitted.
+    // Only poll exact, directly covered entries from the bundled catalog.
+    if obj.coverage != "full" || !crate::registry::supports(obj) {
+        return Err("unsupported_app");
+    }
     let kind = obj.kind.as_str();
     let external = obj.external_id.as_str();
     match (obj.provider.as_str(), kind, external) {
@@ -268,7 +233,7 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
             let url = format!("http://us.patch.battle.net:1119/{external}/versions");
             battle_versions(&client.get(&url, &[]).await?)
         }
-        ("bsg", "launcher", "launcher") => bsg(client).await,
+        ("bsg", "launcher", "launcher") => bsg::observe(client).await,
         _ => Err("unsupported_app"),
     }
 }
@@ -313,19 +278,16 @@ mod tests {
         serde_json::to_vec(&fixture(name)).unwrap()
     }
 
-    fn target(provider: &str, external_id: &str, kind: &str) -> Object {
-        Object {
-            provider: provider.into(),
-            external_id: external_id.into(),
-            kind: kind.into(),
-            channel: if provider == "battlenet" {
-                "eu"
-            } else {
-                "global"
-            }
-            .into(),
-            ..Default::default()
-        }
+    fn target(id: &str) -> Object {
+        let provider = id.split_once(':').unwrap().0;
+        crate::registry::catalog(
+            crate::registry::test_products(),
+            &[provider.to_owned()].into(),
+        )
+        .objects
+        .into_iter()
+        .find(|obj| obj.id == id)
+        .unwrap()
     }
 
     fn compress(data: &[u8]) -> Vec<u8> {
@@ -355,7 +317,7 @@ mod tests {
 
     #[tokio::test]
     async fn hoyo_uses_only_unique_main_branch_and_sophon_build_id() {
-        let game = target("hoyo", "gopR6Cufr3", "game");
+        let game = target("hoyo:genshin");
         let o = probe(
             &game,
             vec![
@@ -398,7 +360,7 @@ mod tests {
         // Fixtures deliberately include preload, gray rollout and download URLs.
         for (obj, path, source, pointer, version, digit) in [
             (
-                target("wuwa", "game", "game"),
+                target("wuwa:global"),
                 WUWA,
                 "wuwa_game",
                 "/default/config/indexFileMd5",
@@ -406,7 +368,7 @@ mod tests {
                 "a",
             ),
             (
-                target("wuwa", "launcher", "launcher"),
+                target("wuwa:launcher"),
                 WUWA_LAUNCHER,
                 "wuwa_launcher",
                 "/default/resource/md5",
@@ -414,7 +376,7 @@ mod tests {
                 "b",
             ),
             (
-                target("endfield", "game", "game"),
+                target("endfield:global"),
                 ENDFIELD,
                 "endfield_game",
                 "/pkg/game_files_md5",
@@ -422,7 +384,7 @@ mod tests {
                 "c",
             ),
             (
-                target("endfield", "Official", "launcher"),
+                target("endfield:launcher"),
                 GRYPHLINK,
                 "endfield_launcher",
                 "/md5",
@@ -430,7 +392,7 @@ mod tests {
                 "d",
             ),
             (
-                target("bsg", "launcher", "launcher"),
+                target("bsg:launcher"),
                 BSG,
                 "bsg",
                 "/data/hash",
@@ -461,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn endfield_resources_match_python_json_dumps_and_ignore_order() {
-        let obj = target("endfield", "resources", "resources");
+        let obj = target("endfield:resources");
         let resources = json!({
             "res_version":"玩家🚀",
             "resources":[{"name":"Z","version":"тест, 1"},{"name":"AA","version":"\u{7f}\"β\\"}]
@@ -504,11 +466,11 @@ mod tests {
     #[tokio::test]
     async fn battlenet_requires_one_production_eu_build() {
         let text = fixture("battlenet").as_str().unwrap().to_owned();
-        let wow = target("battlenet", "wow", "game");
+        let wow = target("battlenet:wow-eu");
         for (obj, path) in [
             (&wow, WOW),
             (
-                &target("battlenet", "bna", "launcher"),
+                &target("battlenet:launcher-eu"),
                 "/us.patch.battle.net/bna/versions",
             ),
         ] {
@@ -534,19 +496,67 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_targets_never_trigger_requests() {
+        let launcher = target("bsg:launcher");
         for object in [
-            target("bsg", "eft", "game"),
-            target("battlenet", "wow_beta", "game"),
-            target("endfield", "Beta", "launcher"),
-            target("wuwa", "gray", "game"),
+            target("bsg:eft"),
+            target("bsg:arena"),
+            Object {
+                channel: "beta".into(),
+                ..launcher.clone()
+            },
+            Object {
+                platform: "linux".into(),
+                ..launcher.clone()
+            },
+            Object {
+                kind: "game".into(),
+                ..launcher.clone()
+            },
+            Object {
+                id: "bsg:eft".into(),
+                ..launcher.clone()
+            },
+            Object {
+                coverage: "launcher_only".into(),
+                ..launcher
+            },
+            Object {
+                external_id: "unknown".into(),
+                ..target("hoyo:genshin")
+            },
+            Object {
+                external_id: "wow_beta".into(),
+                ..target("battlenet:wow-eu")
+            },
+            Object {
+                external_id: "Beta".into(),
+                ..target("endfield:launcher")
+            },
+            Object {
+                external_id: "gray".into(),
+                ..target("wuwa:global")
+            },
         ] {
             assert_eq!(probe(&object, vec![]).await, Err("unsupported_app"));
         }
     }
 
     #[tokio::test]
+    async fn registered_launcher_returns_the_probe_identity() {
+        let bytes = include_bytes!("../../specs/v2/fixtures/platforms/bsg-launcher.json");
+        let observation = probe(&target("bsg:launcher"), vec![(BSG, bytes.to_vec())])
+            .await
+            .unwrap();
+        assert_eq!(observation.version, "15.9.9.1234");
+        assert_eq!(
+            observation.fingerprint,
+            "15.9.9.1234:aabbccddeeff00112233445566778899"
+        );
+    }
+
+    #[tokio::test]
     async fn bsg_supports_zlib_but_rejects_truncation_and_decoded_oversize() {
-        let obj = target("bsg", "launcher", "launcher");
+        let obj = target("bsg:launcher");
         let mut compressed = compress(&body("bsg"));
         let o = probe(&obj, vec![(BSG, compressed.clone())]).await.unwrap();
         assert_eq!(o.fingerprint, format!("15.0.0.4607:{}", "e".repeat(32)));
