@@ -1,5 +1,6 @@
 pub mod drova;
 pub mod export;
+pub mod geoip;
 pub mod migration;
 pub mod release;
 pub mod store;

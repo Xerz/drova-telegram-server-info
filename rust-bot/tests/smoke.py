@@ -186,3 +186,9 @@ with tempfile.TemporaryDirectory() as root:
                 print((out + err).decode(errors="replace"))
             assert child.returncode == 0, child.returncode
 print("Offline Telegram/Drova smoke passed")
+
+subprocess.run(
+    [sys.executable, str(pathlib.Path(__file__).with_name("sessions_navigation_smoke.py")),
+     sys.argv[1]],
+    check=True,
+)

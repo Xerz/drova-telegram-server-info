@@ -36,7 +36,13 @@ No command handler is considered done without handler tests and renderer tests.
 - `/logout` removes token and selected station.
 - `/station` paginated picker and all-stations selection.
 - `/limit` valid and invalid inputs.
-- `/sessions` full and short mode.
+- `/sessions` full and short mode, including exactly 300 seconds, active elapsed time,
+  empty results, day boundaries in a non-UTC timezone, and continuous page numbering.
+- GeoIP tests use synthetic City and ASN files; cover IPv4/IPv6, single/malformed/missing
+  databases, HTML escaping, absent IP, and no full IP outside the owner's private session view.
+- Exercise main menu → sessions → station picker → Back → Back on one Telegram message.
+  Cover independent messages, cross-user and stale callbacks, refresh without a history entry,
+  shifted page bounds, and a persisted station choice without losing the filter.
 - `/sessions` renders city and ASN provider organization independently when available.
 - `/sessions` station switcher for all-stations and one-station modes, preserving short mode.
 - `/current` dashboard with mixed station states.

@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use url::Url;
 
+#[path = "app_navigation.rs"]
+mod navigation;
+
 const COMMANDS: &[(&str, &str)] = &[
     ("sessions", "Последние сессии"),
     ("current", "Текущее состояние станций"),
@@ -78,6 +81,7 @@ pub struct App {
     channel_drafts: HashMap<i64, ChannelDraft>,
     counter: u64,
     catalog: Catalog,
+    nav: HashMap<(i64, i64), navigation::Frame>,
 }
 enum Operation {
     Flag {
@@ -161,6 +165,7 @@ impl App {
             channel_drafts: HashMap::new(),
             counter: chrono::Utc::now().timestamp_micros() as u64,
             catalog: Catalog::new(),
+            nav: HashMap::new(),
         }
     }
     pub async fn update(&mut self, update: &Value) -> Result<()> {
@@ -207,8 +212,14 @@ impl App {
                     .call("answerCallbackQuery", &json!({"callback_query_id":cid}))
                     .await;
             }
-            self.handle_callback(chat, callback["data"].as_str().unwrap_or_default())
-                .await
+            let data = callback["data"].as_str().unwrap_or_default();
+            if data.starts_with("nv|") {
+                return self.navigation_callback(chat, edit, data).await;
+            }
+            if edit.is_some_and(|id| self.nav.contains_key(&(chat, id))) {
+                return Ok(());
+            }
+            self.handle_callback(chat, data).await
         } else {
             if message["from"]["id"].as_i64() != Some(chat) {
                 return Ok(());
@@ -228,6 +239,9 @@ impl App {
                             .await;
                     }
                     self.handle(chat, "token", args, 0).await
+                }
+                Some((cmd @ ("start" | "sessions" | "sessions_short"), args)) => {
+                    return self.open_navigation(chat, cmd, args).await;
                 }
                 Some((cmd, args)) => self.handle(chat, cmd, args, 0).await,
                 None if text.starts_with('/')
@@ -362,11 +376,6 @@ impl App {
             "sa" => ("station_all", ""),
             "ss" => ("select", station),
             "sp" => ("station", ""),
-            "sr" | "sl" | "sg" => ("sessions", ""),
-            "sh" | "sq" => ("sessions_short", ""),
-            "sk" => ("session_picker", ""),
-            "sj" => ("session_select", station),
-            "sx" => ("session_select_all", ""),
             "cr" | "co" => ("current", ""),
             "mp" => ("station_manage", ""),
             "ms" | "mn" => ("manage", station),
@@ -638,6 +647,7 @@ impl App {
                 self.store.logout(chat)?;
                 self.pending.retain(|_, p| p.chat != chat);
                 self.channel_drafts.remove(&chat);
+                self.nav.retain(|&(owner_chat, _), _| owner_chat != chat);
                 return Ok("Токен и настройки чата удалены.".into());
             }
             "limit" => {
@@ -663,6 +673,7 @@ impl App {
                 self.catalog = catalog;
                 self.pending.retain(|_, p| p.chat != chat);
                 self.channel_drafts.remove(&chat);
+                self.nav.retain(|&(owner_chat, _), _| owner_chat != chat);
                 return Ok(view::start(&stations, None, self.store.profile(chat)?.limit).into());
             }
             _ => {}
@@ -734,10 +745,7 @@ impl App {
                 "start"
                     | "station"
                     | "station_all"
-                    | "session_picker"
-                    | "session_select_all"
                     | "select"
-                    | "session_select"
                     | "station_manage"
                     | "manage"
                     | "disabled"
@@ -756,72 +764,22 @@ impl App {
         let open = match cmd {
             "start" => view::start(&stations, selected, profile.limit).into(),
             "station" if args != "all" => view::picker(&stations, page, false, false).into(),
-            "station" | "station_all" | "session_select_all" => {
+            "station" | "station_all" => {
                 self.store.select(chat, None)?;
-                if cmd == "session_select_all" {
-                    let rows = client.session_page(owner, None, profile.limit).await?;
-                    view::lines_for_sessions(
-                        &rows,
-                        &stations,
-                        &self.catalog,
-                        profile.limit,
-                        None,
-                        0,
-                        false,
-                        timezone,
-                    )
-                    .into()
-                } else {
-                    "Выбраны все станции.".into()
-                }
+                "Выбраны все станции.".into()
             }
-            "session_picker" => view::picker(&stations, page, false, true).into(),
-            "select" | "session_select" | "manage" => {
+            "select" | "manage" => {
                 let Some(st) = stations.iter().find(|s| s.uuid == args) else {
                     return Ok(view::NO_STATION.into());
                 };
                 self.store.select(chat, Some(&st.uuid))?;
                 if cmd == "manage" {
                     Self::management(st).into()
-                } else if cmd == "session_select" {
-                    let rows = client
-                        .session_page(owner, Some(&st.uuid), profile.limit)
-                        .await?;
-                    view::lines_for_sessions(
-                        &rows,
-                        &stations,
-                        &self.catalog,
-                        profile.limit,
-                        Some(&st.uuid),
-                        0,
-                        false,
-                        timezone,
-                    )
-                    .into()
                 } else {
                     format!("Станция выбрана: {}", html(&st.name)).into()
                 }
             }
             "station_manage" => view::picker(&stations, page, true, false).into(),
-            "sessions" | "sessions_short" => {
-                let catalog = if self.catalog.is_empty() {
-                    Self::products(client).await.unwrap_or_default()
-                } else {
-                    self.catalog.clone()
-                };
-                let rows = client.session_page(owner, selected, profile.limit).await?;
-                view::lines_for_sessions(
-                    &rows,
-                    &stations,
-                    &catalog,
-                    profile.limit,
-                    selected,
-                    page,
-                    cmd == "sessions_short" || args == "short",
-                    timezone,
-                )
-                .into()
-            }
             "current" => {
                 let mut lines = Vec::new();
                 for (i, s) in stations.iter().enumerate() {
