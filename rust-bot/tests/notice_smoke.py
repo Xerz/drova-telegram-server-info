@@ -81,12 +81,24 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if path == "/session-manager/sessions":
             polls += 1
             with sqlite3.connect(db_path) as db:
-                ready = db.execute("SELECT COUNT(*) FROM notice_subscriptions WHERE kind IN ('personal','channel') AND initialized=1 AND mode='all'").fetchone()[0] == 2
+                ready = (
+                    db.execute(
+                        "SELECT COUNT(*) FROM notice_subscriptions "
+                        "WHERE kind IN ('personal','channel') AND initialized=1 AND mode='all'"
+                    ).fetchone()[0]
+                    == 2
+                )
             self.send_body({"sessions":[review(1),review(2)] if ready else [review(1)]})
         elif path == "/v2/events":
             watcher_polls += 1
             with sqlite3.connect(db_path) as db:
-                ready = db.execute("SELECT 1 FROM notice_subscriptions WHERE kind='games' AND initialized=1 AND mode='selected:steam:1'").fetchone() is not None
+                ready = (
+                    db.execute(
+                        "SELECT 1 FROM notice_subscriptions "
+                        "WHERE kind='games' AND initialized=1 AND mode='selected:steam:1'"
+                    ).fetchone()
+                    is not None
+                )
             self.send_body({"events":[] if not ready else [{"id":"steam:1","title":"Synthetic game",
                 "stream_id":"synthetic-stream","provider":"steam","seq":42,"buildid":"new"}],
                 "next_cursor":f"stream:{watcher_polls}","has_more":False})
@@ -112,7 +124,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 result = [message(1,"/token fake-only"),message(2,f"/feedback_channel {CHANNEL}"),
                     cb(3,"fm|c=on"),cb(4,"fcm|d=wrong|c=on"),cb(5,"um|c=all")]
             elif args["offset"] == 6:
-                revisioned = next(x for x in reversed(buttons) if x.startswith("fcm|") and x.endswith("c=on"))
+                revisioned = next(
+                    x for x in reversed(buttons) if x.startswith("fcm|") and x.endswith("c=on")
+                )
                 result = [cb(6,revisioned),cb(7,"fm|c=unexpected"),cb(8,"ua|g=1")]
             elif args["offset"] == 9 and request_membership.is_set():
                 result = [membership(9, False), membership(10, True)]
@@ -121,15 +135,22 @@ class Stub(http.server.BaseHTTPRequestHandler):
             elif args["offset"] == 12:
                 requested = picker_ids[-1]
                 result = [
-                    channel_input(12, chat_shared={"request_id":requested ^ 1,"chat_id":CHANNEL}),
-                    channel_input(13, actor=101, chat_shared={"request_id":requested,"chat_id":CHANNEL}),
-                    channel_input(14, forward_origin={"type":"channel","chat":{"id":CHANNEL}})]
+                    channel_input(
+                        12, chat_shared={"request_id": requested ^ 1, "chat_id": CHANNEL}
+                    ),
+                    channel_input(
+                        13, actor=101, chat_shared={"request_id": requested, "chat_id": CHANNEL}
+                    ),
+                    channel_input(14, forward_origin={"type": "channel", "chat": {"id": CHANNEL}}),
+                ]
             elif args["offset"] == 15:
                 assert len(preview_nonces) == 1, preview_nonces
                 result = [cb(15, "fcb")]
             elif args["offset"] == 16:
                 assert len(picker_ids) == 2 and picker_ids[0] != picker_ids[1]
-                result = [channel_input(16, chat_shared={"request_id":picker_ids[1],"chat_id":CHANNEL})]
+                result = [
+                    channel_input(16, chat_shared={"request_id": picker_ids[1], "chat_id": CHANNEL})
+                ]
             elif args["offset"] == 17:
                 assert len(preview_nonces) == 2 and preview_nonces[0] != preview_nonces[1]
                 result = [cb(17, preview_nonces[0])]
@@ -154,7 +175,10 @@ class Stub(http.server.BaseHTTPRequestHandler):
             markup = args.get("reply_markup",{})
             if "keyboard" in markup:
                 picker = markup["keyboard"][0][0]["request_chat"]
-                assert picker["chat_is_channel"] and picker["bot_administrator_rights"]["can_post_messages"]
+                assert (
+                    picker["chat_is_channel"]
+                    and picker["bot_administrator_rights"]["can_post_messages"]
+                )
                 picker_ids.append(picker["request_id"])
             inline = [b["callback_data"] for row in markup.get("inline_keyboard",[]) for b in row]
             buttons.extend(inline)
@@ -181,30 +205,53 @@ with tempfile.TemporaryDirectory() as root:
         try:
             assert done.wait(12), (polls,watcher_polls,events)
             assert not any("test-review-1" in body for _,body in events)
-            assert [chat for chat,body in events if "test-review-2" in body] == [CHANNEL,CHAT] or sorted(
-                chat for chat,body in events if "test-review-2" in body) == [CHANNEL,CHAT], events
+            assert [chat for chat, body in events if "test-review-2" in body] == [
+                CHANNEL,
+                CHAT,
+            ] or sorted(chat for chat, body in events if "test-review-2" in body) == [
+                CHANNEL,
+                CHAT,
+            ], events
             assert not any("Synthetic game: new" in body for _,body in events), events
             for target in [CHANNEL,CHAT]:
-                parts=[body for chat,body in events if chat == target and ("test-review-2" in body or "продолжение" in body)]
+                parts = [
+                    body
+                    for chat, body in events
+                    if chat == target and ("test-review-2" in body or "продолжение" in body)
+                ]
                 assert len(parts) >= 2 and "финал-отзыва" in parts[-1]
                 assert all(len(body.encode("utf-16-le")) // 2 <= 3500 for body in parts)
                 assert '<a href="https://drova.io/stations/station">' in parts[0]
                 assert "Эта станция:" in parts[0]
             assert any("Состояние уже изменилось" in body for _,body in events)
             db=sqlite3.connect(db_path)
-            jobs=db.execute("select event_key,body,due from notice_events where kind='games'").fetchall()
+            jobs = db.execute(
+                "select event_key,body,due from notice_events where kind='games'"
+            ).fetchall()
             assert len(jobs)==1 and jobs[0][0]=="synthetic-stream:42" and jobs[0][2]%3600==0, jobs
-            assert db.execute("SELECT mode FROM notice_subscriptions WHERE kind='games'").fetchone()[0] == "selected:steam:1"
+            assert (
+                db.execute("SELECT mode FROM notice_subscriptions WHERE kind='games'").fetchone()[0]
+                == "selected:steam:1"
+            )
             request_membership.set()
             assert membership_processed.wait(5)
-            assert db.execute("SELECT kind,mode,suspended FROM notice_subscriptions WHERE kind IN ('personal','channel') ORDER BY kind").fetchall() == [
-                ("channel","all",1), ("personal","all",0)]
+            assert db.execute(
+                "SELECT kind,mode,suspended FROM notice_subscriptions "
+                "WHERE kind IN ('personal','channel') ORDER BY kind"
+            ).fetchall() == [("channel", "all", 1), ("personal", "all", 0)]
             request_wizard.set()
             assert wizard_swap_checked.wait(8), (picker_ids, preview_nonces)
-            assert db.execute("SELECT suspended FROM notice_subscriptions WHERE kind='channel'").fetchone()[0] == 1
+            assert (
+                db.execute(
+                    "SELECT suspended FROM notice_subscriptions WHERE kind='channel'"
+                ).fetchone()[0]
+                == 1
+            )
             allow_wizard_confirm.set()
             assert wizard_confirmed.wait(5)
-            assert db.execute("SELECT mode,suspended FROM notice_subscriptions WHERE kind='channel'").fetchone() == ("all", 0)
+            assert db.execute(
+                "SELECT mode,suspended FROM notice_subscriptions WHERE kind='channel'"
+            ).fetchone() == ("all", 0)
         finally:
             child.terminate()
             out,err=child.communicate(timeout=5)

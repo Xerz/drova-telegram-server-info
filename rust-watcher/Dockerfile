@@ -1,6 +1,12 @@
-FROM rust:1-bookworm AS build
+FROM rust:1-bookworm AS dependencies
 WORKDIR /src
 COPY rust-watcher/Cargo.toml rust-watcher/Cargo.lock ./
+# Cache dependencies independently of the provider implementations.
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked \
+    && cargo clean --release -p steam-watcher-rust && rm src/main.rs
+
+FROM dependencies AS build
 COPY rust-watcher/src ./src
 RUN cargo build --release --locked
 

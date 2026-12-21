@@ -1,0 +1,26 @@
+"730"
+{
+    "config"
+    {
+        "launch"
+        {
+            "0"
+            {
+                "workingdir"    "bin\win64\"
+                "executable"    ".\start\"
+                "path"          "C:\Game Files\"
+                "Installed Path" "%INSTALLDIR%\"
+                "install location" "%INSTALLDIR%\"
+                "arguments"     "-name \"sample\""
+            }
+        }
+    }
+    "depots"
+    {
+        "branches"
+        {
+            "public" { "buildid" "98765" }
+        }
+    }
+}
+Steam>

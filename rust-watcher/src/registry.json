@@ -1,0 +1,218 @@
+{
+  "wargaming": {
+    "account": "Wargaming",
+    "channel": "eu",
+    "objects": [
+      {
+        "key": "wot-eu",
+        "product_id": "c1661a7c-4950-4346-a193-103fb385b6d6",
+        "external_id": "WOT.EU.PRODUCTION",
+        "news_url": "https://worldoftanks.eu/"
+      },
+      {
+        "key": "launcher-eu",
+        "kind": "launcher",
+        "external_id": "WGC.EU.PRODUCTION",
+        "title": "Wargaming Game Center",
+        "news_url": "https://eu.wargaming.net/en/wgc"
+      }
+    ]
+  },
+  "lesta": {
+    "account": "Lesta",
+    "channel": "ru",
+    "objects": [
+      {
+        "key": "mk-ru",
+        "product_id": "21d8c648-8d39-4b3f-8989-69d58fbe7dff",
+        "external_id": "MK.RU.PRODUCTION",
+        "news_url": "https://lesta.ru/ru/games/mk",
+        "title": "Мир кораблей"
+      }
+    ]
+  },
+  "nte": {
+    "account": "NTE",
+    "channel": "global",
+    "objects": [
+      {
+        "key": "global",
+        "product_id": "3d02d4c9-0dfb-44fd-aeb2-2a00d288bf11",
+        "external_id": "3000001",
+        "news_url": "https://nte.perfectworld.com/ru/",
+        "title": "Neverness to Everness (NTE)",
+        "coverage": "resources_only"
+      },
+      {
+        "key": "resources",
+        "kind": "resources",
+        "external_id": "3000001",
+        "title": "NTE · ресурсы"
+      }
+    ]
+  },
+  "epic": {
+    "account": "Epic Games",
+    "channel": "live",
+    "objects": [
+      {
+        "key": "fortnite",
+        "product_id": "d5f88d94-87d5-11e7-bb31-000000003778",
+        "external_id": "Fortnite",
+        "news_url": "https://www.fortnite.com/news"
+      }
+    ]
+  },
+  "hoyo": {
+    "account": "hoYoverse",
+    "channel": "global",
+    "objects": [
+      {
+        "key": "genshin",
+        "product_id": "b05acb00-93ab-4b6d-ab6c-792f72e43665",
+        "external_id": "gopR6Cufr3",
+        "news_url": "https://genshin.hoyoverse.com/en/"
+      },
+      {
+        "key": "hsr",
+        "product_id": "5e3c271e-da2a-4898-a420-9b49d74f2695",
+        "external_id": "4ziysqXOQ8",
+        "news_url": "https://hsr.hoyoverse.com/"
+      },
+      {
+        "key": "zzz",
+        "product_id": "0864eddb-d20d-437d-a322-329ccda51ad0",
+        "external_id": "U5hbdsT9W7",
+        "news_url": "https://zenless.hoyoverse.com/"
+      },
+      {
+        "key": "hi3-global",
+        "external_id": "5TIVvvcwtM",
+        "news_url": "https://honkaiimpact3.hoyoverse.com/global/"
+      }
+    ]
+  },
+  "wuwa": {
+    "account": "KuroGames",
+    "channel": "global",
+    "objects": [
+      {
+        "key": "global",
+        "product_id": "934386db-5b9e-4635-ab70-59d02b6a988d",
+        "external_id": "game",
+        "news_url": "https://wutheringwaves.kurogames.com/en/"
+      },
+      {
+        "key": "launcher",
+        "kind": "launcher",
+        "external_id": "launcher",
+        "title": "Лаунчер WuWa"
+      }
+    ]
+  },
+  "endfield": {
+    "account": "Hypergryph",
+    "channel": "global",
+    "objects": [
+      {
+        "key": "global",
+        "product_id": "b155980e-02e8-4d2d-898b-6d659c6f6aab",
+        "external_id": "game",
+        "news_url": "https://endfield.gryphline.com/en-us/"
+      },
+      {
+        "key": "launcher",
+        "kind": "launcher",
+        "external_id": "Official",
+        "title": "GRYPHLINK"
+      },
+      {
+        "key": "resources",
+        "kind": "resources",
+        "external_id": "resources",
+        "title": "Arknights Endfield · ресурсы"
+      }
+    ]
+  },
+  "bsg": {
+    "account": "Escape from Tarkov",
+    "channel": "global",
+    "objects": [
+      {
+        "key": "eft",
+        "product_id": "cdb6d8f4-6b6f-4f92-a240-56447ed9b42d",
+        "external_id": "eft",
+        "news_url": "https://www.escapefromtarkov.com/",
+        "coverage": "launcher_only"
+      },
+      {
+        "key": "arena",
+        "product_id": "1b4253f2-11ae-4d14-92aa-b506a18cf247",
+        "external_id": "arena",
+        "news_url": "https://arena.tarkov.com/",
+        "coverage": "launcher_only"
+      },
+      {
+        "key": "launcher",
+        "kind": "launcher",
+        "external_id": "launcher",
+        "title": "BSG Launcher"
+      }
+    ]
+  },
+  "battlenet": {
+    "account": "Battle.net",
+    "channel": "eu",
+    "objects": [
+      {
+        "key": "wow-eu",
+        "product_id": "d5f88d94-87d5-11e7-bb31-000000003604",
+        "external_id": "wow",
+        "news_url": "https://worldofwarcraft.blizzard.com/"
+      },
+      {
+        "key": "d3-eu",
+        "product_id": "7ef2d90d-b082-4f9a-928f-e8779cd0439f",
+        "external_id": "d3",
+        "news_url": "https://diablo3.blizzard.com/"
+      },
+      {
+        "key": "d2-eu",
+        "product_id": "8560ca9a-f695-4e32-83bf-8cfb0fcee940",
+        "external_id": "osi",
+        "news_url": "https://diablo2.blizzard.com/"
+      },
+      {
+        "key": "d4-eu",
+        "product_id": "dabe7fc3-9b56-4677-ad61-b2bb20251272",
+        "external_id": "fenris",
+        "news_url": "https://diablo4.blizzard.com/"
+      },
+      {
+        "key": "sc2-eu",
+        "product_id": "bff9243e-d776-4aa4-b454-de2605c42f49",
+        "external_id": "s2",
+        "news_url": "https://starcraft2.blizzard.com/"
+      },
+      {
+        "key": "ow-eu",
+        "product_id": "d5f88d94-87d5-11e7-bb31-000000003752",
+        "external_id": "pro",
+        "news_url": "https://overwatch.blizzard.com/"
+      },
+      {
+        "key": "hs-eu",
+        "product_id": "e1f23d6f-5bed-401f-9eaa-966953a8a758",
+        "external_id": "hsb",
+        "news_url": "https://hearthstone.blizzard.com/"
+      },
+      {
+        "key": "launcher-eu",
+        "kind": "launcher",
+        "external_id": "bna",
+        "title": "Battle.net App",
+        "news_url": "https://news.blizzard.com/"
+      }
+    ]
+  }
+}

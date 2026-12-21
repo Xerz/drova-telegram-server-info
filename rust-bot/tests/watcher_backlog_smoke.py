@@ -113,7 +113,8 @@ with tempfile.TemporaryDirectory() as root:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         path = pathlib.Path(root, "fixture.sqlite3")
         env = {**os.environ, "TELEGRAM_BOT_TOKEN": "123:fixture-only", "BOT_SECRET_KEY": KEY,
-               "TELEGRAM_API_BASE": url, "DROVA_BASE_URL": url, "STEAM_WATCHER_TOKEN": "fixture-only",
+               "TELEGRAM_API_BASE": url, "DROVA_BASE_URL": url,
+               "STEAM_WATCHER_TOKEN": "fixture-only",
                "STEAM_WATCHER_URL": url, "RUST_PORT_TEST_NOTICE_SECONDS": "1",
                "RUST_BOT_REQUIRE_MIGRATED": "0", "RUST_BOT_DB": str(path)}
 
@@ -128,13 +129,18 @@ with tempfile.TemporaryDirectory() as root:
         finally:
             close(first)
         with sqlite3.connect(path) as db:
-            db.execute("INSERT INTO notice_subscriptions(chat_id,kind,target,mode,cursor,initialized,game_policy)"
-                       " VALUES(42,'games',42,'selected:steam:1',?,1,?)",
-                       (f"{STREAM}:0", json.dumps({"enabled_since": 0, "selected": {"steam:1": 0}})))
+            db.execute(
+                "INSERT INTO notice_subscriptions"
+                "(chat_id,kind,target,mode,cursor,initialized,game_policy)"
+                " VALUES(42,'games',42,'selected:steam:1',?,1,?)",
+                (f"{STREAM}:0", json.dumps({"enabled_since": 0, "selected": {"steam:1": 0}})),
+            )
 
         def saved():
             with sqlite3.connect(path) as db:
-                return db.execute("SELECT cursor FROM notice_subscriptions WHERE kind='games'").fetchone()[0]
+                return db.execute(
+                    "SELECT cursor FROM notice_subscriptions WHERE kind='games'"
+                ).fetchone()[0]
 
         middle = start(True)
         try:
@@ -149,14 +155,22 @@ with tempfile.TemporaryDirectory() as root:
         try:
             wait_for(lambda: saved() == f"{STREAM}:10001")
             with sqlite3.connect(path) as db:
-                rows = db.execute("SELECT event_key FROM notice_events WHERE kind='games' ORDER BY rowid").fetchall()
+                rows = db.execute(
+                    "SELECT event_key FROM notice_events WHERE kind='games' ORDER BY rowid"
+                ).fetchall()
                 assert rows == [(f"{STREAM}:1",), (f"{STREAM}:10001",)], rows
                 db.execute("UPDATE notice_events SET due=0 WHERE kind='games'")
             assert delivered.wait(5), "pending game events did not reach fake Telegram"
             assert len(deliveries) == 1 and all(f"entry-{i}:" in deliveries[0] for i in [1, 10001])
             def no_pending():
                 with sqlite3.connect(path) as db:
-                    return db.execute("SELECT COUNT(*) FROM notice_events WHERE body IS NOT NULL").fetchone()[0] == 0
+                    return (
+                        db.execute(
+                            "SELECT COUNT(*) FROM notice_events WHERE body IS NOT NULL"
+                        ).fetchone()[0]
+                        == 0
+                    )
+
             wait_for(no_pending)
             assert cursor_trace.count(0) == 1, cursor_trace
         finally:

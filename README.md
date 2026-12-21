@@ -383,6 +383,10 @@ GEOLITE_ASN_DB=/data/GeoLite2-ASN.mmdb
 
 ## Разработка и проверки
 
+[Репетиция миграции на Rust](docs/rust-rehearsal.md) проверяет бота и вотчер
+вместе, включая Steam и девять дополнительных провайдеров. В инструкции есть
+команды для тестовых баз, закрытых снимков и готовых образов.
+
 Код находится в [`src/drova_bot`](src/drova_bot), спецификации и фикстуры — в
 [`specs/v2`](specs/v2/README.md). Изменения проходят цикл
 `spec → fixtures → failing tests → code → passing tests`.

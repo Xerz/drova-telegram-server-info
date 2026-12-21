@@ -7,6 +7,9 @@ services:
     environment:
       RUST_BOT_DB: /data/drova_bot.rust.sqlite3
       RUST_BOT_REQUIRE_MIGRATED: "1"
+      # The base bot inherits .env. Only the watcher needs the Epic client credentials.
+      EPIC_CLIENT_ID: ""
+      EPIC_CLIENT_SECRET: ""
   steam-watcher:
     image: ${RUST_WATCHER_IMAGE:?set RUST_WATCHER_IMAGE to the selected Rust watcher image digest}
     environment:

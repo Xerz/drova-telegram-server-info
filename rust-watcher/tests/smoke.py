@@ -4,7 +4,6 @@ import contextlib
 import http.server
 import json
 import os
-from pathlib import Path
 import socket
 import sqlite3
 import subprocess
@@ -14,11 +13,21 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 STREAM = "01ef0cf5-3ad7-44b0-b43a-f22b1760e158"
 TOKEN = "loopback-test-only"
 BIN = str(Path(sys.argv[1]).resolve())
 BOT = str(Path(sys.argv[2]).resolve()) if len(sys.argv) > 2 else None
+
+
+def process_alive(pid):
+    # Signal 0 checks existence without delivering a signal, including on macOS.
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 class Catalog(http.server.BaseHTTPRequestHandler):
@@ -33,6 +42,8 @@ class Catalog(http.server.BaseHTTPRequestHandler):
              "https://store.steampowered.com/app/440/"},
             {"productId": "d", "title": "D", "requiredAccount": "Steam", "inShopUrl":
              "https://store.steampowered.com/app/500/"},
+            {"productId": "d5f88d94-87d5-11e7-bb31-000000003778", "title": "Fortnite",
+             "requiredAccount": "Epic Games"},
             {"productId": "invalid", "title": "Fake", "requiredAccount": "Steam", "inShopUrl":
              "https://not-steam.invalid/app/999/"},
         ]
@@ -117,8 +128,11 @@ def pair_with_bot(directory, port):
 
         with contextlib.closing(sqlite3.connect(database)) as conn:
             conn.execute("INSERT INTO profiles(chat_id,owner) VALUES(42,'synthetic')")
-            conn.execute("INSERT INTO notice_subscriptions(chat_id,kind,target,mode,cursor,initialized)"
-                         " VALUES(42,'games',42,'all',?,1)", (f"{STREAM}:41",))
+            conn.execute(
+                "INSERT INTO notice_subscriptions(chat_id,kind,target,mode,cursor,initialized)"
+                " VALUES(42,'games',42,'all',?,1)",
+                (f"{STREAM}:41",),
+            )
             conn.commit()
             env["GAME_UPDATES_ENABLED"] = "true"
             with bot_process() as child:
@@ -139,8 +153,11 @@ def pair_with_bot(directory, port):
                     assert wait_for(lambda: deliveries, child)[0][0] == 42
                     assert "200" in deliveries[0][1]
                     wait_for(
-                        lambda: conn.execute("SELECT COUNT(*) FROM notice_events WHERE body IS NOT NULL")
-                        .fetchone()[0] == 0, child,
+                        lambda: conn.execute(
+                            "SELECT COUNT(*) FROM notice_events WHERE body IS NOT NULL"
+                        ).fetchone()[0]
+                        == 0,
+                        child,
                     )
                     assert len(deliveries) == 1
                 finally:
@@ -153,13 +170,14 @@ def create_legacy(db):
         conn.executescript("""
             CREATE TABLE alembic_version(version_num VARCHAR(32) NOT NULL PRIMARY KEY);
             INSERT INTO alembic_version VALUES ('0001_watcher');
-            CREATE TABLE watcher_meta(id INTEGER NOT NULL PRIMARY KEY, stream_id VARCHAR(36) NOT NULL,
-                catalog_updated_at FLOAT, checked_at FLOAT);
+            CREATE TABLE watcher_meta(id INTEGER NOT NULL PRIMARY KEY,
+                stream_id VARCHAR(36) NOT NULL, catalog_updated_at FLOAT, checked_at FLOAT);
             CREATE TABLE watched_apps(appid INTEGER NOT NULL, branch VARCHAR(32) NOT NULL,
-                title TEXT NOT NULL, active BOOLEAN NOT NULL, buildid VARCHAR(64), last_success_at FLOAT,
-                error_code VARCHAR(64), PRIMARY KEY(appid, branch));
-            CREATE TABLE watcher_events(seq INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, appid INTEGER NOT NULL,
-                branch VARCHAR(32) NOT NULL, title TEXT NOT NULL, previous_buildid VARCHAR(64) NOT NULL,
+                title TEXT NOT NULL, active BOOLEAN NOT NULL, buildid VARCHAR(64),
+                last_success_at FLOAT, error_code VARCHAR(64), PRIMARY KEY(appid, branch));
+            CREATE TABLE watcher_events(seq INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                appid INTEGER NOT NULL, branch VARCHAR(32) NOT NULL, title TEXT NOT NULL,
+                previous_buildid VARCHAR(64) NOT NULL,
                 buildid VARCHAR(64) NOT NULL, observed_at FLOAT NOT NULL);
             INSERT INTO watched_apps VALUES (730,'public','B',1,'100',1700000000,NULL);
             INSERT INTO watcher_events VALUES (41,730,'public','B','99','100',1700000000);
@@ -225,6 +243,7 @@ target = Path({str(build_target)!r})
 def line(value):
     with log.open("a") as out:
         print(os.getpid(), value, file=out)
+assert not (set(os.environ) & {{"EPIC_CLIENT_ID", "EPIC_CLIENT_SECRET", "STEAM_WATCHER_TOKEN"}})
 line("start")
 assert all(os.isatty(fd) for fd in (0,1,2))
 print("Steam>", end="", flush=True)
@@ -243,7 +262,8 @@ for command in sys.stdin:
             print("No app info in cache")
             cold = False
         else:
-            print('"730" {{ "depots" {{ "branches" {{ "public" {{ "buildid" "' + target.read_text() + '" }} }} }} }}')
+            print('"730" {{ "depots" {{ "branches" {{ "public" {{ "buildid" "'
+                  + target.read_text() + '" }} }} }} }}')
     elif command == "app_info_print 440":
         time.sleep(40)
     else:
@@ -257,6 +277,8 @@ for command in sys.stdin:
     config = {
         "PATH": os.environ.get("PATH", ""),
         "STEAM_WATCHER_TOKEN": TOKEN,
+        "EPIC_CLIENT_ID": "fixture",
+        "EPIC_CLIENT_SECRET": "fixture",
         "STEAM_DATABASE_URL": f"sqlite+aiosqlite:///{db}",
         "DROVA_BASE_URL": f"http://127.0.0.1:{catalog.server_port}",
         "STEAM_API_HOST": "127.0.0.1",
@@ -267,9 +289,16 @@ for command in sys.stdin:
         "STEAM_STARTUP_TIMEOUT": "5",
     }
 
-    assert subprocess.run([BIN, "--prepare-db"], env={**config, "UPDATE_PROVIDERS": "steam,epic"}).returncode != 0
+    assert (
+        subprocess.run(
+            [BIN, "--prepare-db"], env={**config, "UPDATE_PROVIDERS": "steam,unknown"}
+        ).returncode
+        != 0
+    )
     with sqlite3.connect(db) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0001_watcher"
+        assert (
+            conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0001_watcher"
+        )
     subprocess.run([BIN, "--prepare-db"], env=config, check=True)
     check_env = {"PATH": config["PATH"]}
     original = db.read_bytes()
@@ -281,7 +310,10 @@ for command in sys.stdin:
     wal.unlink()
     assert not session_log.exists()
     with sqlite3.connect(db) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_platforms"
+        assert (
+            conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+            == "0002_platforms"
+        )
 
     config["RUST_WATCHER_REQUIRE_PREPARED"] = "1"
     unprepared = directory / "missing.sqlite"
@@ -295,7 +327,8 @@ for command in sys.stdin:
         status, page = api(port, "/v1/events?limit=1")
         assert status == 200 and page["events"][0]["seq"] == 41
         assert set(page["events"][0]) == {
-            "appid", "title", "branch", "stream_id", "seq", "previous_buildid", "buildid", "observed_at"
+            "appid", "title", "branch", "stream_id", "seq",
+            "previous_buildid", "buildid", "observed_at"
         }
         assert api(port, "/v2/events?cursor=nonsense")[0] == 400
         assert api(port, "/v2/events?limit=501")[0] == 400
@@ -329,10 +362,10 @@ for command in sys.stdin:
         assert commands == ["start", "login anonymous", "app_info_update 1", "app_info_print 730",
                             "app_info_print 730", "app_info_print 570", "app_info_print 570",
                             "app_info_print 570", "app_info_print 440"], commands
-        # The migrated legacy object is the first row; failed app metadata doesn't replace its session.
+        # Failed metadata must keep the original session for the migrated object.
         pids = {line.split()[0] for line in session_log.read_text().splitlines()}
         assert len(pids) == 1
-        assert not Path(f"/proc/{next(iter(pids))}").exists()
+        assert not process_alive(next(iter(pids)))
         if BOT is not None:
             pair_with_bot(directory, port)
 
@@ -346,19 +379,43 @@ for command in sys.stdin:
         event, = page["events"]
         assert (event["seq"], event["previous_buildid"], event["buildid"]) == (43, "200", "100")
         second_pid = session_log.read_text().splitlines()[-1].split()[0]
-        assert Path(f"/proc/{second_pid}").exists()
-    assert not Path(f"/proc/{second_pid}").exists()
+        assert process_alive(second_pid)
+    assert not process_alive(second_pid)
 
+    # Missing credentials fail locally before OAuth. The Steam loop must still run.
+    mixed = {**config, "UPDATE_PROVIDERS": "steam,epic", "EPIC_CLIENT_SECRET": ""}
+    with run(mixed) as proc:
+        def checked_both():
+            _, feed = api(port, "/v2/games")
+            epic = feed["providers"].get("epic", {})
+            return feed if epic.get("error_code") == "epic_credentials_missing" else None
+
+        feed = wait_for(checked_both, proc)
+        assert feed["providers"]["steam"]["unmapped"] == 1
+        assert feed["providers"]["epic"]["total"] == 1
+        game, = (g for g in feed["games"] if g["provider"] == "epic")
+        assert game["id"] == "epic:fortnite" and game["buildid"] is None
+        assert game["error_code"] == "epic_credentials_missing"
+        assert len(api(port, "/v1/games")[1]["games"]) == 4
+        wait_for(lambda: session_log.read_text().splitlines()[-1].split()[0] != second_pid, proc)
+    assert subprocess.run([BIN, "--prepare-db"], env=config).returncode != 0
+    subprocess.run([BIN, "--check-db", str(db)], env=check_env, check=True)
+    subprocess.run([BIN, "--prepare-db"], env=mixed, check=True)
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO update_objects VALUES ('epic:test','epic',1,'{}')")
     assert subprocess.run([BIN, "--prepare-db"], env=config).returncode != 0
     assert subprocess.run([BIN, "--check-db", str(db)], env=check_env).returncode != 0
     with sqlite3.connect(db) as conn:
-        assert conn.execute("SELECT active FROM update_objects WHERE id='epic:test'").fetchone() == (1,)
+        assert conn.execute(
+            "SELECT active FROM update_objects WHERE id='epic:test'"
+        ).fetchone() == (1,)
         assert conn.execute("SELECT max(seq) FROM update_journal").fetchone() == (43,)
 
 
-with tempfile.TemporaryDirectory() as path, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Catalog) as server:
+with (
+    tempfile.TemporaryDirectory() as path,
+    http.server.ThreadingHTTPServer(("127.0.0.1", 0), Catalog) as server,
+):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         exercise(Path(path), server)

@@ -22,6 +22,16 @@ use std::time::{Duration, Instant};
 const PROMPT: &[u8] = b"Steam>";
 const OUTPUT_LIMIT: usize = 8_000_000;
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+// SteamCMD prints some Windows directories with a literal trailing separator.
+// Match only a complete path field on its own line. Leave escaped quotes,
+// already escaped separators and every build/branch field to the VDF parser.
+static WINDOWS_DIRECTORY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?mi)^([ \t]*"(?:workingdir|path|executable|installed path|install location)"[ \t]+"#,
+        r#""(?:[^"\r\n]*[^"\\\r\n])?\\)("[ \t]*\r?)$"#,
+    ))
+    .unwrap()
+});
 static TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*("(?:\\.|[^"\\])*"|[{}])"#).unwrap());
 static REFRESH_ERROR: LazyLock<Regex> =
@@ -64,6 +74,7 @@ impl<'a> Vdf<'a> {
 
 fn app_info(output: &str, appid: u32) -> Option<String> {
     let output = ANSI.replace_all(output, "");
+    let output = WINDOWS_DIRECTORY.replace_all(&output, r"$1\$2");
     let start = Regex::new(&format!(r#""{appid}"\s*\{{"#))
         .ok()?
         .find(&output)?
@@ -148,6 +159,7 @@ impl Session {
             .stderr(Stdio::from(slave))
             .process_group(0)
             .env_remove("STEAM_WATCHER_TOKEN")
+            .env_remove("EPIC_CLIENT_ID")
             .env_remove("EPIC_CLIENT_SECRET")
             .spawn()?;
         Ok(Self {
@@ -346,6 +358,25 @@ pub fn wait(duration: Duration, stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_directory_separators_do_not_hide_public_builds() {
+        let data = include_str!("../tests/fixtures/windows-paths.vdf");
+        assert_eq!(app_info(data, 730).as_deref(), Some("98765"));
+        let crlf = data.replace('\n', "\r\n");
+        assert_eq!(app_info(&crlf, 730).as_deref(), Some("98765"));
+        let escaped = data.replace("\\\"\n", "\\\\\"\n");
+        assert_eq!(app_info(&escaped, 730).as_deref(), Some("98765"));
+        for bad in [
+            data.replace("workingdir", "unknown"),
+            data.replace("98765", "98765\\"),
+            data.replace("98765", "bad"),
+            data.replace("    }\n}\nSteam>", "    }\nSteam>"),
+            data.replace("98765", "98765\" \"buildid\" \"222"),
+        ] {
+            assert!(app_info(&bad, 730).is_none());
+        }
+    }
+
     #[test]
     fn parses_only_complete_public_metadata() {
         assert_eq!(

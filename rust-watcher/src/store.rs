@@ -1,9 +1,10 @@
+use crate::registry::{self, Catalog};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::time::Duration;
 use unicode_casefold::UnicodeCaseFold;
@@ -159,15 +160,15 @@ fn from_ts(time: f64) -> Result<String> {
 pub struct Store(Connection);
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::open_inner(path, false)
+    pub fn open(path: &Path, enabled: &BTreeSet<String>) -> Result<Self> {
+        Self::open_inner(path, false, enabled)
     }
 
-    pub fn open_prepared(path: &Path) -> Result<Self> {
-        Self::open_inner(path, true)
+    pub fn open_prepared(path: &Path, enabled: &BTreeSet<String>) -> Result<Self> {
+        Self::open_inner(path, true, enabled)
     }
 
-    fn open_inner(path: &Path, prepared: bool) -> Result<Self> {
+    fn open_inner(path: &Path, prepared: bool, enabled: &BTreeSet<String>) -> Result<Self> {
         ensure!(
             path.is_absolute(),
             "STEAM_DATABASE_URL must identify an absolute path"
@@ -231,15 +232,7 @@ impl Store {
                 [Uuid::new_v4().to_string()],
             )?;
         }
-        let active_non_steam: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM update_objects WHERE active=1 AND provider<>'steam')",
-            [],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            !active_non_steam,
-            "database contains active non-Steam watcher objects; keep the Python watcher"
-        );
+        validate_active(&tx, Some(enabled))?;
         // Validate expected table shapes, including for previously migrated empty databases.
         tx.prepare("SELECT id,provider,active,payload FROM update_objects")?;
         tx.prepare("SELECT seq,payload FROM update_journal")?;
@@ -248,7 +241,7 @@ impl Store {
         Ok(Self(conn))
     }
 
-    pub fn check_copy(path: &Path) -> Result<()> {
+    fn snapshot_uri(path: &Path) -> Result<url::Url> {
         ensure!(
             path.is_absolute(),
             "watcher check needs an absolute SQLite path"
@@ -266,7 +259,12 @@ impl Store {
         }
         let mut uri = url::Url::from_file_path(path)
             .map_err(|()| anyhow::anyhow!("invalid watcher SQLite path"))?;
-        uri.set_query(Some("immutable=1"));
+        uri.set_query(Some("mode=ro&immutable=1"));
+        Ok(uri)
+    }
+
+    pub fn check_copy(path: &Path) -> Result<()> {
+        let uri = Self::snapshot_uri(path)?;
         let conn = Connection::open_with_flags(
             uri.as_str(),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -284,26 +282,18 @@ impl Store {
         );
         let (stream, _, _) = meta(&conn)?;
         ensure!(Uuid::parse_str(&stream).is_ok(), "invalid watcher stream");
-        let active_non_steam: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM update_objects WHERE active=1 AND provider<>'steam')",
-            [],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            !active_non_steam,
-            "database contains active non-Steam watcher objects; keep the Python watcher"
-        );
+        validate_active(&conn, None)?;
         let store = Self(conn);
         store.games()?;
         store.events(None, 1)?;
         Ok(())
     }
 
-    pub fn replace_catalog(&mut self, objects: Vec<Object>, now: DateTime<Utc>) -> Result<()> {
+    pub fn replace_catalog(&mut self, catalog: Catalog, now: DateTime<Utc>) -> Result<()> {
+        let Catalog { objects, unmapped } = catalog;
         let tx = self.0.transaction()?;
         let active: HashSet<_> = objects.iter().map(|o| o.id.as_str()).collect();
-        let mut query =
-            tx.prepare("SELECT id FROM update_objects WHERE active=1 AND provider='steam'")?;
+        let mut query = tx.prepare("SELECT id FROM update_objects WHERE active=1")?;
         let previous = query
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -320,29 +310,52 @@ impl Store {
                 obj.error_code = old.error_code;
                 obj.last_success_at = old.last_success_at;
             }
-            tx.execute("INSERT INTO update_objects(id,provider,active,payload) VALUES(?,'steam',1,?) ON CONFLICT(id) DO UPDATE SET active=1,payload=excluded.payload",
-                params![obj.id, serde_json::to_string(&obj)?])?;
+            tx.execute("INSERT INTO update_objects(id,provider,active,payload) VALUES(?,?,1,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,active=1,payload=excluded.payload",
+                params![obj.id, obj.provider, serde_json::to_string(&obj)?])?;
         }
         tx.execute(
             "UPDATE watcher_meta SET catalog_updated_at=? WHERE id=1",
             [ts(now)],
         )?;
-        let mut status = get_status(&tx, "steam")?;
-        status.unmapped = 0;
-        save_status(&tx, "steam", &status)?;
+        for (provider, count) in unmapped {
+            let mut status = get_status(&tx, &provider)?;
+            status.unmapped = count;
+            save_status(&tx, &provider, &status)?;
+        }
         tx.commit()?;
         Ok(())
     }
 
-    pub fn steam_objects(&self) -> Result<Vec<Object>> {
-        query_objects(
-            &self.0,
-            "SELECT payload FROM update_objects WHERE active=1 AND provider='steam' ORDER BY rowid",
-        )
+    pub fn provider_objects(&self, provider: &str) -> Result<Vec<Object>> {
+        let mut stmt = self.0.prepare(
+            "SELECT payload FROM update_objects WHERE active=1 AND provider=? ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([provider], |r| r.get::<_, String>(0))?;
+        let mut objects = Vec::new();
+        for row in rows {
+            let object: Object = serde_json::from_str(&row?)?;
+            if object.coverage == "full" {
+                objects.push(object);
+            }
+        }
+        Ok(objects)
     }
 
-    pub fn observe(&mut self, id: &str, build: &str, now: DateTime<Utc>) -> Result<()> {
-        ensure!(valid_build(build), "invalid Steam build ID");
+    pub fn observe(
+        &mut self,
+        id: &str,
+        build: &str,
+        version: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        ensure!(
+            !build.is_empty() && build.chars().count() <= 256 && version.chars().count() <= 100,
+            "invalid observation"
+        );
+        ensure!(
+            !id.starts_with("steam:") || valid_build(build),
+            "invalid Steam build ID"
+        );
         let tx = self.0.transaction()?;
         if let Some(mut object) = lookup(&tx, id)? {
             if let Some(old) = object.buildid.as_ref().filter(|old| *old != build) {
@@ -358,14 +371,14 @@ impl Store {
                     observed_at: iso(now),
                 };
                 event.object.buildid = Some(build.into());
-                event.object.version = Some(build.into());
+                event.object.version = Some(version.into());
                 tx.execute(
                     "UPDATE update_journal SET payload=? WHERE seq=?",
                     params![serde_json::to_string(&event)?, seq],
                 )?;
             }
             object.buildid = Some(build.into());
-            object.version = Some(build.into());
+            object.version = Some(version.into());
             object.last_success_at = Some(iso(now));
             object.error_code = None;
             save_object(&tx, &object)?;
@@ -386,13 +399,18 @@ impl Store {
         Ok(())
     }
 
-    pub fn mark_checked(&mut self, now: DateTime<Utc>, error: Option<&str>) -> Result<()> {
+    pub fn mark_checked(
+        &mut self,
+        provider: &str,
+        now: DateTime<Utc>,
+        error: Option<&str>,
+    ) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute("UPDATE watcher_meta SET checked_at=? WHERE id=1", [ts(now)])?;
-        let mut status = get_status(&tx, "steam")?;
+        let mut status = get_status(&tx, provider)?;
         status.checked_at = Some(iso(now));
         status.error_code = error.map(str::to_string);
-        save_status(&tx, "steam", &status)?;
+        save_status(&tx, provider, &status)?;
         tx.commit()?;
         Ok(())
     }
@@ -408,7 +426,15 @@ impl Store {
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (id, payload) = row?;
-            providers.insert(id, serde_json::from_str::<Status>(&payload)?);
+            let status = serde_json::from_str::<Status>(&payload)?;
+            providers.insert(
+                id,
+                Status {
+                    total: 0,
+                    covered: 0,
+                    ..status
+                },
+            );
         }
         let mut games = Vec::new();
         for object in &objects {
@@ -490,6 +516,25 @@ impl Store {
             has_more,
         }))
     }
+}
+
+fn validate_active(conn: &Connection, enabled: Option<&BTreeSet<String>>) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT id,provider,payload FROM update_objects WHERE active=1")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let provider: String = row.get(1)?;
+        let object: Object = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        ensure!(
+            enabled.is_none_or(|names| names.contains(&provider)),
+            "active provider disabled"
+        );
+        ensure!(
+            object.id == id && object.provider == provider && registry::supports(&object),
+            "unsupported or inconsistent active watcher object"
+        );
+    }
+    Ok(())
 }
 
 pub fn valid_build(value: &str) -> bool {
@@ -628,3 +673,6 @@ pub fn projection(value: Value, fields: &[&str]) -> Value {
             .collect(),
     )
 }
+
+#[cfg(test)]
+mod replay_tests;

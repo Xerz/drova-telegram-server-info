@@ -21,7 +21,8 @@ STATION = "station-1"
 COMMANDS = """sessions current account_menu usage help start token logout station station_all
 station_manage limit sessions_short account disabled stations games desktop_on desktop_off
 updates_on updates_off server_source server_description promocode promocodes export_sessions
-export_sessions_csv export_products export_product_time game_updates feedback_notifications""".split()
+export_sessions_csv export_products export_product_time game_updates feedback_notifications
+""".split()
 
 
 def command(number, text, actor=OWNER):
@@ -71,7 +72,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.headers.get("X-Auth-Token")))
         doc = {
             "/accounting/myaccount": {"uuid":"fake-merchant"},
-            "/server-manager/servers": [{"uuid": STATION, "name": "Игровая <1>", "state": "ONLINE", "published": True, "allow_desktop":state["allow_desktop"]}],
+            "/server-manager/servers": [{"uuid": STATION, "name": "Игровая <1>",
+                "state": "ONLINE", "published": True, "allow_desktop": state["allow_desktop"]}],
             "/product-manager/product/listfull2": [{"productId":"p1","title":"Game"}],
             "/session-manager/sessions": {"sessions":[{"uuid":"s1","server_id":STATION,
                 "created_on":1779102000000,"finished_on":1779102600000,"product_id":"p1"},
@@ -96,7 +98,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             headers = ("Content-Type: " + self.headers["Content-Type"] + "\r\n\r\n").encode()
             file_part = next(part for part in email.parser.BytesParser(policy=email.policy.default)
                              .parsebytes(headers + data).iter_parts() if part.get_filename())
-            messages.append((action, (file_part.get_filename(), file_part.get_payload(decode=True))))
+            messages.append(
+                (action, (file_part.get_filename(), file_part.get_payload(decode=True)))
+            )
         else:
             body = json.loads(data or b"{}")
             if action == "getMe":
@@ -168,7 +172,11 @@ with tempfile.TemporaryDirectory() as root:
             assert sum("Состояние уже изменилось" in x for x in texts) == 3, texts
             assert sum("Состояние станции обновлено" in x for x in texts) == 1, texts
             assert state["mutations"] == 1, state
-            assert ("/session-manager/sessions", {"server_id":STATION,"limit":"9"}, "synthetic-only") in traffic
+            assert (
+                "/session-manager/sessions",
+                {"server_id": STATION, "limit": "9"},
+                "synthetic-only",
+            ) in traffic
             assert all("foreign" not in repr(x) for x in traffic)
             assert b"synthetic-only" not in pathlib.Path(root,"data/fresh.sqlite3").read_bytes()
         finally:

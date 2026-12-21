@@ -11,7 +11,11 @@ Do not start a second Telegram poller using the production bot token.
 - On the host, record the installed Python image IDs, Compose project name, relevant mount paths,
   database schema revisions, and the effective `UPDATE_PROVIDERS` and `GAME_UPDATES_ENABLED`.
   Do not dump the full container environment or `.env`. A running watcher does not mean game notices
-  are enabled. The Rust watcher supports Steam; stop if another provider is enabled.
+  are enabled. Preserve the enabled providers. The default is `steam`. The complete set is
+  `steam,hoyo,wuwa,endfield,battlenet,bsg,epic,wargaming,lesta,nte`. The watcher refuses
+  unknown active objects and configurations that would silently drop an active provider.
+  If Epic is enabled, verify its operator-supplied client credentials are available to the
+  watcher. Missing credentials preserve the Fortnite baseline and report a coverage error.
 - Preserve the original Python Compose configuration and both Python stores. The base Compose
   file is unchanged. The Rust overlay uses a different bot file and watcher volume: prevent a
   previous rehearsal from being confused with the final migrated files.
@@ -46,9 +50,9 @@ Do not start a second Telegram poller using the production bot token.
    `docker-compose.rust.yml`, with ownership permitting UID 10001 to write. Do not populate
    it by starting the watcher on a blank volume. Check file permissions before startup.
    Use the watcher image with `--network none` and `--check-db /data/steam_watcher.sqlite3`
-   against the standalone snapshot. If it is on the older supported watcher schema,
-   run `--prepare-db` on a writable copy with the normal Steam settings, then rerun the
-   offline check. The overlay's watcher will not initialize an empty volume at startup.
+   against the standalone snapshot. Run `--prepare-db` on a writable copy with the intended
+   `UPDATE_PROVIDERS` to validate enabled coverage or upgrade the older supported schema.
+   Rerun the offline check. The overlay's watcher will not initialize an empty volume at startup.
 3. Before activation, verify the prepared Compose configuration points to the two candidate images
    and both migrated stores, and retain the original images, files and verified checksums.
    Use the same Compose project name and the original non-secret settings. Start both together

@@ -1,5 +1,14 @@
+mod adapters;
+mod epic;
+#[cfg(test)]
+mod lifecycle_tests;
+mod metadata;
+#[cfg(test)]
+mod platform_tests;
+mod registry;
 mod steam;
 mod store;
+mod xml;
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::extract::{RawQuery, Request, State};
@@ -8,10 +17,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use chrono::Utc;
+use metadata::Metadata;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +31,6 @@ use steam::{BuildError, Steam};
 use store::{Object, PageRead, Store, projection};
 use subtle::ConstantTimeEq;
 use tokio::signal::unix::{SignalKind, signal};
-use unicode_casefold::UnicodeCaseFold;
 use url::{Host, Url, form_urlencoded};
 
 const STEAM_API_V1_GAMES: &[&str] = &["appid", "title", "buildid", "last_success_at", "error_code"];
@@ -39,6 +48,7 @@ const CATALOG_MAX_BYTES: usize = 32_000_000;
 
 struct Settings {
     db: PathBuf,
+    providers: BTreeSet<String>,
     bind: (String, u16),
     api_token: String,
     catalog: Url,
@@ -51,12 +61,7 @@ struct Settings {
 }
 impl Settings {
     fn from_env() -> Result<Self> {
-        let providers = env_or("UPDATE_PROVIDERS", "steam");
-        ensure!(
-            providers.split(',').map(str::trim).collect::<BTreeSet<_>>()
-                == BTreeSet::from(["steam"]),
-            "Rust watcher supports only UPDATE_PROVIDERS=steam; keep the Python watcher for other providers"
-        );
+        let providers = registry::parse_providers(&env_or("UPDATE_PROVIDERS", "steam"))?;
         let api_token = env_or("STEAM_WATCHER_TOKEN", "");
         ensure!(
             !api_token.trim().is_empty() && api_token.bytes().all(|b| (0x20..0x7f).contains(&b)),
@@ -104,6 +109,7 @@ impl Settings {
             .find(|p| !p.trim().is_empty());
         Ok(Self {
             db: db.into(),
+            providers,
             bind: (env_or("STEAM_API_HOST", "0.0.0.0"), api_port),
             api_token,
             catalog,
@@ -264,60 +270,19 @@ struct Product {
     in_shop_url: Option<String>,
     required_account: Option<String>,
 }
-fn steam_catalog(mut products: Vec<Product>) -> Vec<Object> {
-    products.sort_by_cached_key(|p| {
-        (
-            p.title.as_str().case_fold().collect::<String>(),
-            p.product_id.clone(),
-        )
-    });
-    let mut games = Vec::new();
-    let mut ids = HashSet::new();
-    for product in products {
-        if product.required_account.as_deref() != Some("Steam") || product.title.trim().is_empty() {
-            continue;
-        }
-        let Some(url) = product
-            .in_shop_url
-            .as_deref()
-            .and_then(|s| Url::parse(s).ok())
-        else {
-            continue;
-        };
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str() != Some("store.steampowered.com")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || !matches!(url.port(), None | Some(80 | 443))
-        {
-            continue;
-        }
-        let Some(id) = url
-            .path()
-            .strip_prefix("/app/")
-            .and_then(|s| s.split('/').next())
-        else {
-            continue;
-        };
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(appid) = id.trim_start_matches('0').parse::<u32>() else {
-            continue;
-        };
-        if ids.insert(appid) {
-            games.push(Object::from_steam(
-                appid,
-                product.title.chars().take(1000).collect(),
-            ));
-        }
-    }
-    games
-}
-async fn read_catalog(http: &Client, url: &Url) -> Result<Vec<Object>> {
+async fn read_catalog(
+    http: &Client,
+    url: &Url,
+    enabled: &BTreeSet<String>,
+) -> Result<registry::Catalog> {
     let mut last_status = None;
     for attempt in 0..2 {
-        match http.get(url.clone()).send().await {
+        match http
+            .get(url.clone())
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
             Ok(mut response) if response.status().is_success() => {
                 let mut raw = Vec::new();
                 while let Some(chunk) = response.chunk().await? {
@@ -329,7 +294,13 @@ async fn read_catalog(http: &Client, url: &Url) -> Result<Vec<Object>> {
                 }
                 let products: Vec<Product> = serde_json::from_slice(&raw)?;
                 ensure!(!products.is_empty(), "empty catalog");
-                return Ok(steam_catalog(products));
+                ensure!(
+                    products
+                        .iter()
+                        .all(|p| !p.product_id.trim().is_empty() && !p.title.trim().is_empty()),
+                    "invalid catalog product"
+                );
+                return Ok(registry::catalog(products, enabled));
             }
             Ok(response)
                 if matches!(
@@ -349,8 +320,8 @@ async fn read_catalog(http: &Client, url: &Url) -> Result<Vec<Object>> {
     }
     bail!("catalog unavailable ({last_status:?})")
 }
-async fn refresh_catalog(api: &Api, http: &Client, url: &Url) -> bool {
-    if let Ok(objects) = read_catalog(http, url).await
+async fn refresh_catalog(api: &Api, http: &Client, url: &Url, enabled: &BTreeSet<String>) -> bool {
+    if let Ok(objects) = read_catalog(http, url, enabled).await
         && api
             .db(move |s| s.replace_catalog(objects, Utc::now()))
             .await
@@ -368,21 +339,67 @@ fn next_delay(period: Duration, failures: u32, start: Instant) -> Duration {
         .max(Duration::from_secs(1))
 }
 
+async fn metadata_cycle(api: &Api, provider: &str, client: &mut Metadata) -> Result<bool> {
+    let name = provider.to_owned();
+    let objects = api.db(move |s| s.provider_objects(&name)).await?;
+    client.clear();
+    let mut error = None;
+    for object in objects {
+        let result = match provider {
+            "epic" => client.epic().await,
+            "wargaming" | "lesta" | "nte" => xml::observe(client, &object).await,
+            _ => adapters::observe(client, &object).await,
+        };
+        match result {
+            Ok(obs) => {
+                api.db(move |s| s.observe(&object.id, &obs.fingerprint, &obs.version, Utc::now()))
+                    .await?
+            }
+            Err(reason) => {
+                let code = if provider == "epic" {
+                    reason
+                } else {
+                    "metadata_unavailable"
+                };
+                error = Some(code);
+                api.db(move |s| s.mark_errors(&[object], code)).await?;
+            }
+        }
+    }
+    let name = provider.to_owned();
+    api.db(move |s| s.mark_checked(&name, Utc::now(), error))
+        .await?;
+    Ok(error.is_none())
+}
+
+async fn metadata_worker(api: Api, name: String, mut client: Metadata, period: Duration) {
+    let mut failures = 0u32;
+    loop {
+        let start = Instant::now();
+        match metadata_cycle(&api, &name, &mut client).await {
+            Ok(true) => failures = 0,
+            Ok(false) => failures = failures.saturating_add(1),
+            Err(_) => {
+                eprintln!("watcher provider storage failure");
+                failures = failures.saturating_add(1);
+            }
+        }
+        tokio::time::sleep(next_delay(period, failures, start)).await;
+    }
+}
+
 fn provider_cycle(store: &Mutex<Store>, steam: &mut Steam, stop: &AtomicBool) -> Result<bool> {
     let objects: Vec<_> = store
         .lock()
         .map_err(|_| anyhow::anyhow!("watcher storage lock poisoned"))?
-        .steam_objects()?
-        .into_iter()
-        .filter(|o| o.coverage == "full")
-        .collect();
+        .provider_objects("steam")?;
     if !objects.is_empty() && !steam.refresh(stop) {
         if !stop.load(Ordering::Relaxed) {
             let mut store = store
                 .lock()
                 .map_err(|_| anyhow::anyhow!("watcher storage lock poisoned"))?;
             store.mark_errors(&objects, "steamcmd_refresh")?;
-            store.mark_checked(Utc::now(), Some("steamcmd_refresh"))?;
+            store.mark_checked("steam", Utc::now(), Some("steamcmd_refresh"))?;
         }
         return Ok(false);
     }
@@ -403,7 +420,7 @@ fn provider_cycle(store: &Mutex<Store>, steam: &mut Steam, stop: &AtomicBool) ->
             .lock()
             .map_err(|_| anyhow::anyhow!("watcher storage lock poisoned"))?;
         match observed {
-            Ok(build) => store.observe(&object.id, &build, Utc::now())?,
+            Ok(build) => store.observe(&object.id, &build, &build, Utc::now())?,
             Err(BuildError::Metadata) => {
                 errors = true;
                 store.mark_errors(std::slice::from_ref(object), "metadata_unavailable")?;
@@ -418,7 +435,11 @@ fn provider_cycle(store: &Mutex<Store>, steam: &mut Steam, stop: &AtomicBool) ->
     store
         .lock()
         .map_err(|_| anyhow::anyhow!("watcher storage lock poisoned"))?
-        .mark_checked(Utc::now(), errors.then_some("metadata_unavailable"))?;
+        .mark_checked(
+            "steam",
+            Utc::now(),
+            errors.then_some("metadata_unavailable"),
+        )?;
     Ok(!errors)
 }
 
@@ -437,7 +458,8 @@ async fn run(settings: Settings) -> Result<()> {
         tokio::net::TcpListener::bind((settings.bind.0.as_str(), settings.bind.1)).await?;
     let mut http = Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .user_agent("DrovaUpdateWatcher/2")
         .redirect(reqwest::redirect::Policy::none());
     if let Some(proxy) = settings.proxy {
         http = http.proxy(
@@ -448,9 +470,9 @@ async fn run(settings: Settings) -> Result<()> {
     }
     let http = http.build()?;
     let store = if env_or("RUST_WATCHER_REQUIRE_PREPARED", "0") == "1" {
-        Store::open_prepared(&settings.db)?
+        Store::open_prepared(&settings.db, &settings.providers)?
     } else {
-        Store::open(&settings.db)?
+        Store::open(&settings.db, &settings.providers)?
     };
     let api = Api {
         store: Arc::new(Mutex::new(store)),
@@ -458,7 +480,7 @@ async fn run(settings: Settings) -> Result<()> {
     };
     let stop = Arc::new(AtomicBool::new(false));
     let (api_stop, api_stopped) = tokio::sync::oneshot::channel::<()>();
-    let (initial_done, initial_wait) = tokio::sync::oneshot::channel::<()>();
+    let (initial_done, mut initial_wait) = tokio::sync::watch::channel(());
     let mut server = tokio::spawn(
         axum::serve(listener, router(api.clone()))
             .with_graceful_shutdown(async {
@@ -466,15 +488,41 @@ async fn run(settings: Settings) -> Result<()> {
             })
             .into_future(),
     );
+    // Each provider has its own sequential poll loop. Only the HTTP permits are shared.
+    let limiter = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut workers = tokio::task::JoinSet::new();
+    for name in settings.providers.iter().filter(|n| n.as_str() != "steam") {
+        let (id, secret) = if name == "epic" {
+            (
+                env_or("EPIC_CLIENT_ID", ""),
+                env_or("EPIC_CLIENT_SECRET", ""),
+            )
+        } else {
+            Default::default()
+        };
+        let client = Metadata::new(http.clone(), limiter.clone(), id, secret);
+        let mut ready = initial_wait.clone();
+        let name = name.clone();
+        let api = api.clone();
+        workers.spawn(async move {
+            if ready.changed().await.is_ok() {
+                metadata_worker(api, name, client, settings.poll).await;
+            }
+        });
+    }
+    let steam_enabled = settings.providers.contains("steam");
     let catalog_api = api.clone();
     let catalog = tokio::spawn(async move {
-        // Match the Python boot path: finish an initial attempt before provider polling.
-        let _ = refresh_catalog(&catalog_api, &http, &settings.catalog).await;
-        let _ = initial_done.send(());
+        // Even a failed initial refresh permits polling the previously stored catalog.
+        let mut ready = Some(initial_done);
         let mut failures = 0u32;
         loop {
             let start = Instant::now();
-            let success = refresh_catalog(&catalog_api, &http, &settings.catalog).await;
+            let success =
+                refresh_catalog(&catalog_api, &http, &settings.catalog, &settings.providers).await;
+            if let Some(done) = ready.take() {
+                let _ = done.send(());
+            }
             failures = if success {
                 0
             } else {
@@ -486,7 +534,7 @@ async fn run(settings: Settings) -> Result<()> {
     let signal_stop = stop.clone();
     let worker_stop = stop.clone();
     let provider = tokio::spawn(async move {
-        if initial_wait.await.is_err() {
+        if !steam_enabled || initial_wait.changed().await.is_err() {
             return Ok(());
         }
         tokio::task::spawn_blocking(move || {
@@ -514,6 +562,7 @@ async fn run(settings: Settings) -> Result<()> {
     signal_stop.store(true, Ordering::Relaxed);
     catalog.abort();
     let _ = catalog.await;
+    workers.shutdown().await;
     let _ = api_stop.send(());
     provider.await??;
     match failure {
@@ -571,8 +620,8 @@ async fn main() {
             }
             [command] if command == "--prepare-db" => {
                 let settings = Settings::from_env()?;
-                let store =
-                    Store::open(&settings.db).context("watcher storage is not compatible")?;
+                let store = Store::open(&settings.db, &settings.providers)
+                    .context("watcher storage is not compatible")?;
                 let _ = store
                     .games()
                     .context("watcher storage feed validation failed")?;

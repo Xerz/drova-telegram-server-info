@@ -65,12 +65,15 @@ def rust_overlay() -> None:
             (project / name).write_bytes((ROOT / name).read_bytes())
         bot_image = "ghcr.io/example/bot@sha256:" + "a" * 64
         watcher_image = "ghcr.io/example/watcher@sha256:" + "b" * 64
+        providers = "steam,hoyo,wuwa,endfield,battlenet,bsg,epic,wargaming,lesta,nte"
         for enabled in ("false", "true"):
+            selected = providers if enabled == "true" else "steam"
             (project / ".env").write_text(
                 f"RUST_BOT_IMAGE={bot_image}\n"
                 f"RUST_WATCHER_IMAGE={watcher_image}\n"
                 f"GAME_UPDATES_ENABLED={enabled}\n"
-                "UPDATE_PROVIDERS=steam\n"
+                f"UPDATE_PROVIDERS={selected}\n"
+                "EPIC_CLIENT_ID=test-id\nEPIC_CLIENT_SECRET=test-secret\n"
             )
             result = subprocess.run(
                 [
@@ -99,7 +102,13 @@ def rust_overlay() -> None:
             assert bot["environment"]["GAME_UPDATES_ENABLED"] == enabled
             assert bot["environment"]["RUST_BOT_REQUIRE_MIGRATED"] == "1"
             assert bot["environment"]["RUST_BOT_DB"] == "/data/drova_bot.rust.sqlite3"
-            assert watcher["environment"]["UPDATE_PROVIDERS"] == "steam"
+            assert watcher["environment"]["UPDATE_PROVIDERS"] == selected
+            for key, value in (
+                ("EPIC_CLIENT_ID", "test-id"),
+                ("EPIC_CLIENT_SECRET", "test-secret"),
+            ):
+                assert watcher["environment"][key] == value
+                assert bot["environment"][key] == ""
             assert watcher["environment"]["RUST_WATCHER_REQUIRE_PREPARED"] == "1"
             assert watcher["volumes"][0]["source"] == "rust-steam-watcher-data"
             assert all(
