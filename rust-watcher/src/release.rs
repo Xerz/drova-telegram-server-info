@@ -49,7 +49,7 @@ impl From<Reason> for State {
     }
 }
 
-pub struct Release(Option<PathBuf>);
+pub struct Release(Option<(PathBuf, fs::File)>);
 
 impl Release {
     pub fn from_env() -> Result<Self> {
@@ -57,6 +57,9 @@ impl Release {
             return Ok(Self(None));
         };
         let path = normalized(&PathBuf::from(raw))?;
+        let mut lock_path = path.clone().into_os_string();
+        lock_path.push(".lock");
+        let lock_path = Path::new(&lock_path);
         let db = super::Settings::database()?;
         if db.parent().is_some_and(Path::exists) {
             let db = normalized(&db)?;
@@ -64,11 +67,20 @@ impl Release {
                 let mut reserved = db.as_os_str().to_owned();
                 reserved.push(suffix);
                 ensure!(
-                    path != Path::new(&reserved),
+                    path != Path::new(&reserved) && lock_path != Path::new(&reserved),
                     "release path conflicts with SQLite"
                 );
             }
         }
+        // The marker itself is replaced on every write. Lock a stable sibling.
+        ensure!(!lock_path.is_symlink(), "invalid watcher release lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(lock_path)?;
+        lock.try_lock()
+            .context("watcher release state already in use")?;
         // Never replace an unrelated file (especially the watcher database).
         if let Ok(meta) = path.symlink_metadata() {
             ensure!(
@@ -81,7 +93,7 @@ impl Release {
                 ensure!(old.version == 1, "unsupported previous release state");
             }
         }
-        let release = Self(Some(path));
+        let release = Self(Some((path, lock)));
         release.publish(Reason::Starting)?;
         Ok(release)
     }
@@ -91,7 +103,7 @@ impl Release {
     }
 
     pub fn publish(&self, reason: Reason) -> Result<()> {
-        if let Some(path) = &self.0 {
+        if let Some((path, _lock)) = &self.0 {
             Self::replace(path, State::from(reason))
                 .context("cannot publish watcher release state")?;
         }
@@ -109,6 +121,7 @@ impl Release {
             serde_json::to_writer(&file, &state)?;
             file.sync_all()?;
             fs::rename(&tmp, path)?;
+            fs::File::open(path.parent().context("missing release directory")?)?.sync_all()?;
             Ok(())
         })();
         if result.is_err() {

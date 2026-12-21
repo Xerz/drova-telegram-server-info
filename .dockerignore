@@ -22,3 +22,15 @@ specs/v2/fixtures/api/raw
 
 rust-bot/target
 rust-watcher/target
+
+build
+content
+.playwright-mcp
+**/.DS_Store
+**/.env*
+**/*.sqlite*
+**/*.db
+**/*.mmdb
+**/*.bundle
+**/*.pem
+**/*.key

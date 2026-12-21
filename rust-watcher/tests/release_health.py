@@ -159,6 +159,8 @@ for raw in sys.stdin:
         assert journal() == 0
         first = state(path)["updated_at"]
         cli("--check-health")
+        # A colliding second launch must not replace the first process's marker.
+        cli(expected=1)
         assert state(path)["ready"]
         wait(proc, lambda: state(path)["updated_at"] > first, "heartbeat")
         assert state(path)["ready"] and journal() == 0
