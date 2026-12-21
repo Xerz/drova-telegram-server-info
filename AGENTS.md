@@ -13,8 +13,7 @@ its maintenance-window commands are **not** test commands.
 Use a clean checkout/worktree of `rust-port`. Run from the repository root with Rust/Cargo, Python
 3.12 and uv. Start without a production `.env`, real credentials, production mounts or database
 files. Dependency downloads may require network access; test traffic must use loopback fakes only.
-Run this baseline (shell commands for macOS/Linux; use Linux or WSL2 for any Unix-specific smoke
-test that does not work on your host):
+Start with these native Cargo and offline fixture checks on macOS or Linux:
 
 ```sh
 uv sync --frozen --dev
@@ -26,9 +25,21 @@ uv run --frozen python scripts/rehearse_rust_import.py \
   --bot rust-bot/target/debug/drova-telegram-rust \
   --watcher rust-watcher/target/debug/steam-watcher-rust
 uv run --frozen python rust-bot/tests/notice_smoke.py rust-bot/target/debug/drova-telegram-rust
+```
+
+Run the full watcher smoke **on Linux only** (a Linux VM or Linux CI is fine). It checks
+SteamCMD process liveness and cleanup through Linux `/proc/<pid>`; on macOS those assertions
+cannot validate the test. Build both Linux binaries with the Cargo commands above in that
+environment first; macOS binaries cannot be reused there. If you only ran the native checks on
+macOS, report the full watcher smoke as not run locally.
+
+```sh
 uv run --frozen python rust-watcher/tests/smoke.py \
   rust-watcher/target/debug/steam-watcher-rust rust-bot/target/debug/drova-telegram-rust
 ```
+
+[Linux CI for the original rehearsal instructions](https://github.com/Xerz/drova-telegram-server-info/actions/runs/50750109857)
+passed the existing fixture checks. It is not a test of the finished images or a Mac run.
 
 With Docker Compose v2 available, also run `uv run --frozen python scripts/check_compose.py`.
 That checks rendered configuration, not container startup. See
