@@ -20,7 +20,23 @@ from scripts import rust_release_images as images
 HEAD = "a" * 40
 LABEL = "org.opencontainers.image.revision"
 OCI = "application/vnd.oci.image."
-EXE = {"bot": "drova-telegram-rust", "watcher": "steam-watcher-rust"}
+
+
+def docker_entrypoint(role: str) -> str:
+    dockerfile = Path(__file__).resolve().parents[1] / f"rust-{role}" / "Dockerfile"
+    (entry,) = [
+        line for line in dockerfile.read_text().splitlines() if line.startswith("ENTRYPOINT ")
+    ]
+    (name,) = json.loads(entry.removeprefix("ENTRYPOINT "))
+    assert isinstance(name, str)
+    return name
+
+
+EXE = {role: docker_entrypoint(role) for role in ("bot", "watcher")}
+
+
+def test_image_intake_matches_real_dockerfiles() -> None:
+    assert images.EXECUTABLES == EXE
 
 
 def packed(value: object) -> bytes:
