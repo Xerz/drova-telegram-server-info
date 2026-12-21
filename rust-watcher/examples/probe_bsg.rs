@@ -1,9 +1,11 @@
 //! Opt-in public launcher metadata probe. Never constructs a watcher store.
-#[path = "../src/bsg.rs"]
+#[path = "../src/adapters/bsg.rs"]
 mod bsg;
 #[allow(dead_code)]
 #[path = "../src/epic.rs"]
 mod epic;
+#[path = "../src/adapters/fields.rs"]
+mod fields;
 #[allow(dead_code)]
 #[path = "../src/metadata.rs"]
 mod metadata;

@@ -1,10 +1,11 @@
 //! BSG Launcher distribution metadata only.
-use crate::metadata::{MAX_BYTES, Metadata, Observation, Result, decode_zlib, version_hash};
+use super::fields::version_hash;
+use crate::metadata::{MAX_BYTES, Metadata, Observation, Result, decode_zlib};
 use serde_json::Value;
 
 const INVALID: &str = "invalid_metadata";
 
-pub(crate) async fn observe(client: &mut Metadata) -> Result<Observation> {
+pub(super) async fn observe(client: &mut Metadata) -> Result<Observation> {
     let body = client
         .get(
             "https://launcher.escapefromtarkov.ru/launcher/GetLauncherDistrib",
@@ -14,7 +15,7 @@ pub(crate) async fn observe(client: &mut Metadata) -> Result<Observation> {
     decode(&body)
 }
 
-pub(crate) fn decode(body: &[u8]) -> Result<Observation> {
+pub(super) fn decode(body: &[u8]) -> Result<Observation> {
     if body.len() > MAX_BYTES {
         return Err("response_too_large");
     }
