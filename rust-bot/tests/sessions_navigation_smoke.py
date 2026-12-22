@@ -57,6 +57,8 @@ class Harness(http.server.ThreadingHTTPServer):
         self.catalog_requests = 0
         self.catalog_unavailable = False
         self.station_failures = 0
+        self.session_unavailable = False
+        self.source_missing_flags = False
         self.long_dashboard = False
         self.dashboard_stations = None
         self.mutations = 0
@@ -114,6 +116,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if target.path == "/session-manager/sessions":
             query = dict(urllib.parse.parse_qsl(target.query))
             self.server.session_calls.append(query)
+            if self.server.session_unavailable:
+                self.send_error(404)
+                return
             rows = [
                 row for row in self.server.rows
                 if not query.get("server_id") or row["server_id"] == query["server_id"]
@@ -134,6 +139,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for i in range(45)
             ])
             return
+        if target.path == "/server-manager/servers/alpha" and self.server.source_missing_flags:
+            self.reply({"name": "Альфа & <1>", "description": ""})
+            return
         if target.path == "/product-manager/product/listfull2":
             self.server.catalog_requests += 1
             if self.server.catalog_unavailable:
@@ -143,12 +151,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/accounting/myaccount": {"uuid": "test-owner"},
             "/server-manager/servers": [
                 {"uuid": "alpha", "name": "Альфа & <1>", "state": "BUSY",
-                 "published": True, "allow_desktop": False},
-                {"uuid": "beta", "name": "Бета", "state": "UNVERIFIED", "published": False},
+                 "published": True, "allow_desktop": False, "disable_updates": True},
+                {"uuid": "beta", "name": "Бета", "state": "UNVERIFIED",
+                 "published": False, "allow_desktop": True, "disable_updates": False},
             ],
             "/server-manager/serverproduct/list4edit2/alpha": [
-                {"productId": "game", "name": "Game <demo>", "enabled": True},
+                {"productId": "game", "name": "Game <demo>", "enabled": True,
+                 "published": True, "available": True},
+                {"productId": "disabled-game", "name": "A disabled <game>", "enabled": False,
+                 "published": False, "available": True},
             ],
+            "/server-manager/serverproduct/list4edit2/alpha/game": {
+                "productId": "game", "title": "Game <demo>", "enabled": True,
+                "published": True, "available": True,
+                "defaultGamePath": "C:/Synthetic/<game>.exe",
+                "defaultWorkPath": "C:/Synthetic",
+                "defaultArgs": "--demo & safe",
+                "defaultAllowedPaths": "C:/Synthetic",
+                "args": "--override",
+            },
+            "/server-manager/serverproduct/list4edit2/beta": [],
             "/accounting/prepaid/list_unused_promocodes/false": [],
             "/accounting/prepaid/prepaid_stats4merchant/test-owner": {},
             "/accounting/tinkoff/prepaid/getOpenedDeals": [],
@@ -156,7 +178,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/accounting/statistics/myserverusageprepared": {},
             "/server-manager/serverendpoint/list/alpha": [],
             "/server-manager/serverendpoint/list/beta": [],
-            "/server-manager/servers/alpha": {"description": "Синтетическое описание"},
+            "/server-manager/servers/alpha": {
+                "name": "Альфа & <1>", "description": "<p>Синтетическое описание</p>",
+                "published": True, "allow_desktop": False, "disable_updates": True,
+            },
+            "/server-manager/servers/beta": {
+                "name": "Бета", "description": "", "published": False,
+                "allow_desktop": True, "disable_updates": False,
+            },
             "/product-manager/product/listfull2": [{"productId": "game", "title": "Game <demo>"}],
         }
         if target.path not in routes:
@@ -311,8 +340,79 @@ def exercise(server):
     empty = click(server, clamped, "Обновить")
     assert "Сессии не найдены" in empty["text"] and "стр. 1" in empty["text"]
     assert server.errors.empty()
+    station_menu_parity(server)
     direct_entry_cases(server)
     wizard_navigation(server)
+
+
+def station_menu_parity(server):
+    server.rows = fixture_sessions()
+    server.long_dashboard = False
+    page = server.command("/station_manage")
+    assert page["text"] == "Управление станциями · стр. 1/1\nВыберите станцию:", page
+    labels = [b["text"] for row in page["reply_markup"]["inline_keyboard"] for b in row]
+    assert "Бета · скрыта · UNVERIFIED" in labels, page
+    panel = click(server, page, "Альфа & <1>")
+    assert panel["text"] == (
+        "<b>Альфа &amp; &lt;1&gt;</b>\n"
+        "<b>Game &lt;demo&gt;</b> · 💳 prepaid ✅ finished · 00:01 · 6 мин · Тестоград"
+    ), panel
+    assert server.session_calls[-1] == {"server_id": "alpha", "limit": "1"}
+    labels = [b["text"] for row in panel["reply_markup"]["inline_keyboard"] for b in row]
+    for label in ("✅ Опубликована", "🚫 Полный доступ", "🚫 Обновления", "🎮 Игры", "📝 Описание"):
+        assert label in labels, panel
+    assert "2001:db8::1" not in panel["text"] and "synthetic-client" not in panel["text"]
+    games = click(server, panel, "🎮 Игры")
+    assert "Игры станции Альфа &amp; &lt;1&gt; · стр. 1/1" in games["text"]
+    labels = [b["text"] for row in games["reply_markup"]["inline_keyboard"] for b in row]
+    assert labels[:2] == ["🚫 A disabled <game> · отключен, не опубликован", "✅ Game <demo>"]
+    detail = click(server, games, "✅ Game <demo>")
+    for expected in (
+        "Игра на станции Альфа &amp; &lt;1&gt;",
+        "<b>Game &lt;demo&gt;</b>",
+        "Технический ID: <code>game</code>",
+        "Статус: включена · опубликована · доступна",
+        "Параметры запуска по умолчанию",
+        "Путь: <code>C:/Synthetic/&lt;game&gt;.exe</code>",
+        "Рабочая папка: <code>C:/Synthetic</code>",
+        "Аргументы: <code>--demo &amp; safe</code>",
+        "Доступные пути: <code>C:/Synthetic</code>",
+        "Переопределения\nАргументы: <code>--override</code>",
+    ):
+        assert expected in detail["text"], detail
+    games = click(server, detail, "Назад")
+    panel = click(server, games, "Назад")
+    source = click(server, panel, "📝 Описание")
+    assert "Исходник описания станции" in source["text"]
+    assert (
+        '<pre><code class="language-html">&lt;p&gt;Синтетическое описание&lt;/p&gt;</code></pre>'
+        in source["text"]
+    )
+    panel = click(server, source, "Назад")
+    page = click(server, panel, "Назад")
+    beta = click(server, page, "Бета · скрыта · UNVERIFIED")
+    assert beta["text"] == "<b>Бета</b>\nнет сессий", beta
+    empty = click(server, beta, "🎮 Игры")
+    assert "Игры не найдены." in empty["text"], empty
+    beta = click(server, empty, "Назад")
+    server.session_unavailable = True
+    failed = server.command("/manage alpha")
+    assert "ошибка загрузки последней сессии" in failed["text"], failed
+    server.session_unavailable = False
+    restored = server.command("/manage alpha")
+    assert "<b>Game &lt;demo&gt;</b>" in restored["text"], restored
+    server.dashboard_stations = [{"uuid": "alpha", "name": "Альфа & <1>", "state": "BUSY"}]
+    server.source_missing_flags = True
+    unknown = server.command("/manage alpha")
+    assert "Публикация: неизвестно" in unknown["text"]
+    assert "Полный доступ: неизвестно" in unknown["text"]
+    assert "Обновления: неизвестно" in unknown["text"]
+    labels = [b["text"] for row in unknown["reply_markup"]["inline_keyboard"] for b in row]
+    assert not any(word in label for word in ("Публикация", "Полный доступ", "Обновления")
+                   for label in labels), unknown
+    server.dashboard_stations = None
+    server.source_missing_flags = False
+    assert server.mutations == 0
 
 
 def cancel_after_station_change(server):
@@ -320,7 +420,7 @@ def cancel_after_station_change(server):
     # after another message has selected Beta. Never revive it on return.
     preview = server.command("/desktop_on")
     assert "Подтвердите" in preview["text"]
-    selected = click(server, server.command("/station"), "Бета")
+    selected = click(server, server.command("/station"), "Бета · скрыта · UNVERIFIED")
     assert "Станция выбрана: Бета" in selected["text"]
     until_processed(server, server.callback(preview, "Отмена"))
     cancelled = None if server.output.empty() else server.output.get_nowait()
@@ -457,6 +557,8 @@ def wizard_navigation(server):
 def current_after_restart(server):
     server.rows = fixture_sessions()
     server.long_dashboard = False
+    panel = server.command("/manage alpha")
+    assert "<b>Game &lt;demo&gt;</b>" in panel["text"], panel
     dashboard = server.command("/current")
     sessions = server.command("/sessions")
     title = "Game &lt;demo&gt;"

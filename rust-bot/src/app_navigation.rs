@@ -865,7 +865,7 @@ impl App {
                     let mut rows = vec![vec![("Все станции".into(), Action::Select(None))]];
                     for station in stations.iter().skip(8 * *page).take(8) {
                         rows.push(vec![(
-                            station.name.clone(),
+                            view::station_display_name(station),
                             Action::Select(Some(station.uuid.clone())),
                         )]);
                     }
@@ -968,7 +968,12 @@ impl App {
                         .iter()
                         .find(|st| &st.uuid == id)
                         .context("selected station unavailable")?;
-                    let view = Self::management(st);
+                    let timezone = profile
+                        .timezone
+                        .as_deref()
+                        .and_then(|tz| tz.parse().ok())
+                        .unwrap_or_else(view::timezone);
+                    let view = self.management(st, &mut client, owner, timezone).await?;
                     let layout = Self::legacy_layout(&view.rows, &Some(id.clone()));
                     Ok((view, layout))
                 }

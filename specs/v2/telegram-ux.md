@@ -166,7 +166,8 @@
 
 - `/station_manage` is the primary station-management UX.
 - It opens a paginated station picker, without an all-stations option, because station
-  operations target one station.
+  operations target one station. The picker shows page number/total and station badges
+  for hidden, non-online and Trial stations.
 - Selecting a station persists it as the chat's selected station and opens a station
   panel headed by the station name. The panel does not duplicate publication,
   desktop or updates status as text lines; those states are represented directly by
@@ -192,9 +193,16 @@
 - Desktop/update buttons are inline writes with stale-state protection; success returns
   the refreshed station panel and a short callback toast.
 - The station panel shows latest session status using `get_sessions(server_id, limit=1)`,
-  without a separate `Latest session:` label.
+  without a separate `Latest session:` label: bold product title, billing and session
+  state, chat-local start time, duration and optional city. Distinguish no session
+  from a failed history lookup. Do not display customer IP or full client ID.
+  Read publication, desktop and updates as explicit state buttons; unknown state
+  must not be presented as confirmed on/off.
 - `Games` and `Description` are shown as emoji buttons in one row. The `Games` button
-  opens the selected station's game picker. Game list and game detail messages include
+  opens the selected station's game picker, alphabetically sorted with page count,
+  enabled/published/available badges and empty-state text. Detail uses the exact
+  station-product edit endpoint and displays technical ID, three state flags, default
+  launch parameters and overrides (or their explicit absence). Game list and game detail messages include
   a button back to the station management panel.
 - The `Description` button shows the current escaped HTML description source and puts
   the chat into a 30-minute in-memory waiting state. The next non-command message is

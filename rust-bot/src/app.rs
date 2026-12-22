@@ -805,7 +805,7 @@ impl App {
                 };
                 self.store.select(chat, Some(&st.uuid))?;
                 if cmd == "manage" {
-                    Self::management(st).into()
+                    self.management(st, client, owner, timezone).await?.into()
                 } else {
                     format!("Станция выбрана: {}", html(&st.name)).into()
                 }
@@ -1101,6 +1101,40 @@ impl App {
                     return Ok(view::NO_SCOPE.into());
                 };
                 let path = format!("/server-manager/serverproduct/list4edit2/{}", st.uuid);
+                if cmd == "game" {
+                    let product = id(args)?;
+                    let game = client.read(&format!("{path}/{product}"), &[], true).await?;
+                    if Self::product_id(&game) != Some(product) {
+                        return Ok("Игра не найдена.".into());
+                    }
+                    let mut rows = Vec::new();
+                    if let Some(enabled) = Self::enabled(&game).filter(|_| product.len() <= 58) {
+                        rows.push(vec![button(
+                            if enabled {
+                                "Скрыть на станции"
+                            } else {
+                                "Открыть на станции"
+                            },
+                            format!("{}|g={product}", if enabled { "gh" } else { "gw" }),
+                        )]);
+                    }
+                    if product.len() <= 58 {
+                        rows.push(vec![button(
+                            "Скрыть на всех станциях",
+                            format!("gt|g={product}"),
+                        )]);
+                    }
+                    return Ok(View {
+                        text: view::station_game_detail(
+                            st,
+                            product,
+                            &game,
+                            Self::product_name(&game),
+                        ),
+                        rows,
+                    }
+                    .into());
+                }
                 let items = client.read(&path, &[("user_id", owner)], true).await?;
                 let games = items.as_array().context("invalid station products")?;
                 if cmd == "game_hide" || cmd == "game_show" {
@@ -1132,42 +1166,8 @@ impl App {
                     ));
                     return Ok("".into());
                 }
-                if cmd == "game" {
-                    let product = id(args)?;
-                    let Some(game) = games.iter().find(|g| Self::product_id(g) == Some(product))
-                    else {
-                        return Ok("Игра не найдена.".into());
-                    };
-                    let rows = Self::enabled(game)
-                        .filter(|_| product.len() <= 58)
-                        .map(|enabled| {
-                            vec![vec![button(
-                                if enabled {
-                                    "Скрыть"
-                                } else {
-                                    "Показать"
-                                },
-                                format!("{}|g={product}", if enabled { "gh" } else { "gw" }),
-                            )]]
-                        })
-                        .unwrap_or_default();
-                    let mut rows = rows;
-                    if product.len() <= 58 {
-                        rows.push(vec![button(
-                            "Скрыть на всех станциях",
-                            format!("gt|g={product}"),
-                        )]);
-                    }
-                    return Ok(View {
-                        text: html(Self::product_name(game)),
-                        rows,
-                    }
-                    .into());
-                }
-                let visible = games
-                    .iter()
-                    .filter(|g| cmd != "disabled" || Self::enabled(g) == Some(false))
-                    .collect::<Vec<_>>();
+                let mut visible = games.iter().collect::<Vec<_>>();
+                visible.sort_by_key(|game| Self::product_name(game).to_lowercase());
                 let page = page.min(visible.len().saturating_sub(1) / 10);
                 let mut rows = vec![];
                 for g in visible.iter().skip(page * 10).take(10) {
@@ -1175,7 +1175,25 @@ impl App {
                         Self::product_id(g).filter(|p| p.len() <= 58 && id(p).is_ok())
                     {
                         rows.push(vec![button(
-                            Self::product_name(g),
+                            {
+                                let flags = Self::product_flags(g);
+                                let known = Self::enabled(g).is_some()
+                                    && g["published"].as_bool().is_some()
+                                    && g["available"].as_bool().is_some();
+                                let marker = if !flags.is_empty() {
+                                    "🚫"
+                                } else if known {
+                                    "✅"
+                                } else {
+                                    "ℹ️"
+                                };
+                                let suffix = if flags.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", flags.join(", "))
+                                };
+                                format!("{marker} {}{suffix}", Self::product_name(g))
+                            },
                             format!("gs|g={product}"),
                         )]);
                     }
@@ -1192,13 +1210,15 @@ impl App {
                 }
                 View {
                     text: format!(
-                        "{}: {}",
-                        if cmd == "disabled" {
-                            "Проблемные продукты"
+                        "Игры станции {} · стр. {}/{}\nВыберите игру:{}",
+                        html(&st.name),
+                        page + 1,
+                        visible.len().div_ceil(10).max(1),
+                        if visible.is_empty() {
+                            "\nИгры не найдены."
                         } else {
-                            "Выберите игру"
-                        },
-                        html(&st.name)
+                            ""
+                        }
                     ),
                     rows,
                 }
@@ -1217,12 +1237,8 @@ impl App {
                     .await?;
                 let current = result["description"].as_str().unwrap_or_default();
                 if cmd == "server_source" {
-                    format!(
-                        "{}\n<pre>{}</pre>",
-                        html(&st.name),
-                        html(&current.chars().take(2000).collect::<String>())
-                    )
-                    .into()
+                    view::server_source(st, result["name"].as_str().unwrap_or(&st.name), current)
+                        .into()
                 } else {
                     if args.is_empty() || args.chars().count() > 1500 {
                         return Ok("Укажите новое описание (до 1500 символов): /server_description &lt;text&gt;.".into());
@@ -1425,27 +1441,92 @@ impl App {
         }
     }
 
-    fn management(st: &Station) -> View {
-        let onoff = |v: Option<bool>| if v == Some(true) { "0" } else { "1" };
-        View {
-            text: format!("Управление станцией: {}", html(&st.name)),
-            rows: vec![
-                vec![button(
-                    "Публикация",
-                    format!("rp|s={}|e={}", st.uuid, onoff(st.published)),
-                )],
-                vec![button(
-                    "Полный доступ",
-                    format!("rd|s={}|e={}", st.uuid, onoff(st.allow_desktop)),
-                )],
-                vec![button(
-                    "Обновления",
-                    format!("ru|s={}|e={}", st.uuid, onoff(st.disable_updates)),
-                )],
-                vec![button("Игры", "mg"), button("Исходник описания", "mx")],
-                vec![button("Назад", "mp")],
-            ],
+    async fn management(
+        &self,
+        st: &Station,
+        client: &mut Drova<'_>,
+        owner: &str,
+        timezone: chrono_tz::Tz,
+    ) -> Result<View> {
+        let source = client
+            .read(
+                &format!("/server-manager/servers/{}", st.uuid),
+                &[("user_id", owner)],
+                true,
+            )
+            .await?;
+        let (latest, failed) = match client.session_page(owner, Some(&st.uuid), 1).await {
+            Ok(list) => (
+                list.into_iter().find(|r| {
+                    r.server_id == st.uuid && r.merchant_id.as_deref().is_none_or(|id| id == owner)
+                }),
+                false,
+            ),
+            Err(e)
+                if e.downcast_ref::<Rejected>().is_some_and(|e| {
+                    matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                }) =>
+            {
+                return Err(e);
+            }
+            Err(_) => (None, true),
+        };
+        let fetched;
+        let catalog = if self.catalog.is_empty() && latest.is_some() {
+            fetched = Self::products(client).await.unwrap_or_default();
+            &fetched
+        } else {
+            &self.catalog
+        };
+        let desktop = source["allow_desktop"].as_bool().or(st.allow_desktop);
+        let updates_disabled = source["disable_updates"].as_bool().or(st.disable_updates);
+        let state_button =
+            |state: Option<bool>, true_label: &str, false_label: &str, action: &str| {
+                state.map(|v| {
+                    button(
+                        if v { true_label } else { false_label },
+                        format!("{action}|s={}|e={}", st.uuid, if v { "0" } else { "1" }),
+                    )
+                })
+            };
+        let mut text = format!(
+            "<b>{}</b>\n{}",
+            html(&st.name),
+            view::station_latest_session(
+                latest.as_ref(),
+                failed,
+                catalog,
+                timezone,
+                chrono::Utc::now().timestamp_millis()
+            )
+        );
+        let mut rows = Vec::new();
+        if let Some(b) = state_button(st.published, "✅ Опубликована", "🚫 Скрыта", "rp")
+        {
+            rows.push(vec![b]);
+        } else {
+            text.push_str("\nПубликация: неизвестно");
         }
+        let mut controls = Vec::new();
+        if let Some(b) = state_button(desktop, "✅ Полный доступ", "🚫 Полный доступ", "rd")
+        {
+            controls.push(b);
+        } else {
+            text.push_str("\nПолный доступ: неизвестно");
+        }
+        // disable_updates is inverse of visible updates-on state and callback toggles the underlying flag.
+        if let Some(b) = state_button(updates_disabled, "🚫 Обновления", "✅ Обновления", "ru")
+        {
+            controls.push(b);
+        } else {
+            text.push_str("\nОбновления: неизвестно");
+        }
+        if !controls.is_empty() {
+            rows.push(controls);
+        }
+        rows.push(vec![button("🎮 Игры", "mg"), button("📝 Описание", "mx")]);
+        rows.push(vec![button("Назад", "mp")]);
+        Ok(View { text, rows })
     }
     fn preview(&mut self, chat: i64, owner: String, operation: Operation, text: String) -> View {
         let max = Duration::from_secs(300);
