@@ -172,6 +172,44 @@ fn inline_text(text: &str, requested: usize) -> (String, bool, usize, usize) {
     (text, false, index, total)
 }
 
+// Dashboard rows have self-contained HTML. Page by complete rows so emphasis
+// survives navigation; use the existing safe plain-text fallback for a giant row.
+fn current_inline_text(text: &str, requested: usize) -> (String, bool, usize, usize) {
+    if text.encode_utf16().count() <= 3900 {
+        return inline_text(text, requested);
+    }
+    let mut pages = Vec::new();
+    let mut page = String::new();
+    let mut units = 0;
+    for line in text.split('\n') {
+        let n = line.encode_utf16().count();
+        if n > 3800 {
+            return inline_text(text, requested);
+        }
+        if units + 1 + n > 3800 {
+            pages.push(std::mem::take(&mut page));
+            units = 0;
+        }
+        if !page.is_empty() {
+            page.push('\n');
+            units += 1;
+        }
+        page.push_str(line);
+        units += n;
+    }
+    if !page.is_empty() {
+        pages.push(page);
+    }
+    let total = pages.len();
+    let index = requested.min(total - 1);
+    (
+        format!("Текст {}/{}\n\n{}", index + 1, total, pages[index]),
+        true,
+        index,
+        total,
+    )
+}
+
 fn consumes_action(data: &str) -> bool {
     matches!(
         data.split('|').next().unwrap_or_default(),
@@ -648,7 +686,11 @@ impl App {
             ),
         };
         let mut layout = layout;
-        let (text, html, index, count) = inline_text(&output.text, text_page);
+        let (text, html, index, count) = if matches!(screen, Screen::Read("current", _)) {
+            current_inline_text(&output.text, text_page)
+        } else {
+            inline_text(&output.text, text_page)
+        };
         let mut text_nav = vec![];
         if index > 0 {
             text_nav.push(("← Текст".into(), Action::TextPage(index - 1)));

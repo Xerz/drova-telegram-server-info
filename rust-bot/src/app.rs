@@ -813,17 +813,23 @@ impl App {
             "station_manage" => view::picker(&stations, page, true, false).into(),
             "current" => {
                 let mut lines = Vec::new();
-                let render_session = view::current_session_renderer(
-                    &self.catalog,
+                // Like /sessions, a persisted profile may be used before /token
+                // has populated the new process's in-memory product catalog.
+                let fetched;
+                let catalog = if self.catalog.is_empty() && !stations.is_empty() {
+                    fetched = Self::products(client).await.unwrap_or_default();
+                    &fetched
+                } else {
+                    &self.catalog
+                };
+                let render_row = view::current_row_renderer(
+                    catalog,
                     timezone,
                     chrono::Utc::now().timestamp_millis(),
                 );
                 for (i, s) in stations.iter().enumerate() {
-                    let last = match client.session_page(owner, Some(&s.uuid), 1).await {
-                        Ok(list) => list
-                            .first()
-                            .map(&render_session)
-                            .unwrap_or_else(|| "нет сессий".into()),
+                    let line = match client.session_page(owner, Some(&s.uuid), 1).await {
+                        Ok(list) => render_row(i + 1, s, list.first(), false),
                         Err(e)
                             if e.downcast_ref::<Rejected>().is_some_and(|e| {
                                 matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
@@ -831,13 +837,9 @@ impl App {
                         {
                             return Err(e);
                         }
-                        Err(_) => "ошибка загрузки".into(),
+                        Err(_) => render_row(i + 1, s, None, true),
                     };
-                    lines.push(format!(
-                        "{}. {} · {last}",
-                        i + 1,
-                        view::current_station_label(s)
-                    ));
+                    lines.push(line);
                 }
                 View {
                     text: if lines.is_empty() {

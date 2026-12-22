@@ -54,8 +54,11 @@ class Harness(http.server.ThreadingHTTPServer):
         self.update_number = 0
         self.message_number = 1000
         self.reject_next_edit = False
+        self.catalog_requests = 0
+        self.catalog_unavailable = False
         self.station_failures = 0
         self.long_dashboard = False
+        self.dashboard_stations = None
         self.mutations = 0
 
     def update(self, payload):
@@ -121,13 +124,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.station_failures -= 1
             self.send_error(503)
             return
+        if target.path == "/server-manager/servers" and self.server.dashboard_stations is not None:
+            self.reply(self.server.dashboard_stations)
+            return
         if target.path == "/server-manager/servers" and self.server.long_dashboard:
             self.reply([
-                {"uuid": f"test-long-{i}", "name": f"Станция {i} " + "<&>" * 25,
-                 "state": "ONLINE", "published": True}
+                {"uuid": f"test-long-{i}", "name": f"Станция {i} \n" + "<&>" * 25,
+                 "state": "OFFLINE", "published": False}
                 for i in range(45)
             ])
             return
+        if target.path == "/product-manager/product/listfull2":
+            self.server.catalog_requests += 1
+            if self.server.catalog_unavailable:
+                self.send_error(404)
+                return
         routes = {
             "/accounting/myaccount": {"uuid": "test-owner"},
             "/server-manager/servers": [
@@ -263,28 +274,30 @@ def exercise(server):
     server.rows = server.rows[:2]
     clamped = click(server, second_page, "Обновить")
     assert "стр. 1" in clamped["text"] and "стр. 2" not in clamped["text"]
+    catalog_requests = server.catalog_requests
     dashboard = server.command("/current")
+    assert server.catalog_requests == catalog_requests
     for expected in (
-        "1. 🌐 Альфа &amp; &lt;1&gt; · <b>Game &lt;demo&gt;</b>",
-        "💳 prepaid ✅ finished · 00:01 · 6 мин",
-        "Пример &lt;Сеть&gt; · <code>…ient-0</code>",
-        "2. 🔒 Бета · скрыта · UNVERIFIED · нет сессий",
+        "1. 🌐 💳 ✅ Альфа &amp; &lt;1&gt; · Game &lt;demo&gt; · prepaid · finished"
+        " · 00:01 · 6 мин",
+        "Пример &lt;Сеть&gt; · …ient-0",
+        "<i>2. 🔒 Бета · скрыта · UNVERIFIED · нет сессий</i>",
     ):
         assert expected in dashboard["text"], dashboard["text"]
     assert "2026-05-18" not in dashboard["text"]
-    assert "<code>…ient-0</code>" in dashboard["text"]
+    assert "<b>" not in dashboard["text"] and "<code>" not in dashboard["text"]
     assert "synthetic-client-0" not in dashboard["text"]
     assert "2001:db8::1" not in dashboard["text"]
     root = server.command("/start")
     inline = click(server, root, "Текущее состояние станций")
-    assert "<code>…ient-0</code>" in inline["text"]
+    assert "…ient-0" in inline["text"]
     server.rows[0]["client_id"] = "ш<&"
     short_id = click(server, dashboard, "Обновить")
-    assert "<code>…&lt;&amp;</code>" in short_id["text"]
-    assert "ш" not in short_id["text"].split("<code>", 1)[1]
+    assert " · …&lt;&amp;" in short_id["text"]
+    assert "ш&lt;&amp;" not in short_id["text"]
     server.rows[0]["client_id"] = None
     no_id = click(server, short_id, "Обновить")
-    assert "<code>" not in no_id["text"]
+    assert "…" not in no_id["text"]
     server.rows[0]["client_id"] = "synthetic-client-0"
     server.update({"message": {
         "message_id": server.update_number + 1,
@@ -383,10 +396,14 @@ def direct_entry_cases(server):
     menu = server.command("/start")
     dashboard = click(server, menu, "Текущее состояние станций")
     assert "Станция 0" in dashboard["text"] and "Станция 44" not in dashboard["text"]
+    assert "<i><s>1. 🔒 Станция 0" in dashboard["text"]
     page = click(server, dashboard, "Текст →")
-    assert "Станция 44" in page["text"], page
+    while "Станция 44" not in page["text"]:
+        page = click(server, page, "Текст →")
+    assert "<i><s>40. 🔒 Станция 44" in page["text"], page
     returned = click(server, page, "← Текст")
-    assert "Станция 0" in returned["text"]
+    while "Станция 0" not in returned["text"]:
+        returned = click(server, returned, "← Текст")
     assert "Бот подключен" in click(server, returned, "Назад")["text"]
 
 
@@ -437,6 +454,76 @@ def wizard_navigation(server):
     assert "не подключён" in server.command("/feedback_notifications")["text"]
 
 
+def current_after_restart(server):
+    server.rows = fixture_sessions()
+    server.long_dashboard = False
+    dashboard = server.command("/current")
+    sessions = server.command("/sessions")
+    title = "Game &lt;demo&gt;"
+    assert title in sessions["text"], sessions["text"]
+    assert title in dashboard["text"], dashboard["text"]
+    assert "Неизвестная игра" not in dashboard["text"]
+    dashboard = click(server, dashboard, "Обновить")
+    for view in (
+        dashboard,
+        click(server, server.command("/start"), "Текущее состояние станций"),
+    ):
+        assert title in view["text"] and "…ient-0" in view["text"], view["text"]
+        assert "synthetic-client-0" not in view["text"]
+        assert "2001:db8::1" not in view["text"]
+
+    # Independent row styles: active, offline, hidden, combined, and missing status.
+    variants = [
+        ("BUSY", True, "ACTIVE", "prepaid"),
+        ("OFFLINE", True, "ABORTED", "subscription"),
+        ("LISTEN", False, "FINISHED", "trial"),
+        ("OFFLINE", False, "ACTIVE", "prepaid"),
+        ("BUSY", True, None, None),
+        ("OFFLINE", True, None, None),
+    ]
+    server.dashboard_stations = [
+        {"uuid": f"style-{i}", "name": f"Station {i} <&>", "state": state, "published": published}
+        for i, (state, published, _, _) in enumerate(variants, 1)
+    ]
+    original = server.rows
+    server.rows = [
+        {**original[0], "uuid": f"style-session-{i}", "server_id": f"style-{i}",
+         "status": status, "billing_type": billing,
+         "finished_on": None if status in ("ACTIVE", None) else original[0]["finished_on"]}
+        for i, (_, _, status, billing) in enumerate(variants[:-1], 1)
+    ]
+    lines = server.command("/current")["text"].splitlines()
+    prefixes = (
+        "<b>1. 🌐 💳 🟢 Station 1 &lt;&amp;&gt; · Game &lt;demo&gt; · prepaid · active · ",
+        "<s>2. 🌐 🔁 ⛔ Station 2 &lt;&amp;&gt; · OFFLINE · Game &lt;demo&gt;"
+        " · subscription · aborted · ",
+        "<i>3. 🔒 🧪 ✅ Station 3 &lt;&amp;&gt; · скрыта · Game &lt;demo&gt; · trial · finished · ",
+        "<i><s><b>4. 🔒 💳 🟢 Station 4 &lt;&amp;&gt; · скрыта · OFFLINE · Game &lt;demo&gt;"
+        " · prepaid · active · ",
+        "<b>5. 🌐 🟢 Station 5 &lt;&amp;&gt; · Game &lt;demo&gt; · active · ",
+        "<s>6. 🌐 Station 6 &lt;&amp;&gt; · OFFLINE · нет сессий",
+    )
+    suffixes = (
+        "…ient-0</b>", "…ient-0</s>", "…ient-0</i>",
+        "…ient-0</b></s></i>", "…ient-0</b>", "нет сессий</s>",
+    )
+    for line, prefix, suffix in zip(lines, prefixes, suffixes, strict=True):
+        assert line.startswith(prefix) and line.endswith(suffix), line
+        assert "<code>" not in line and "synthetic-client" not in line and "2001:db8::1" not in line
+    server.dashboard_stations = None
+    server.rows = original
+
+    server.catalog_unavailable = True
+    failed = click(server, dashboard, "Обновить")
+    assert "Неизвестная игра" in failed["text"]
+    assert "…ient-0" in failed["text"]
+    assert "synthetic-client-0" not in failed["text"]
+    assert "2001:db8::1" not in failed["text"]
+    server.catalog_unavailable = False
+    recovered = click(server, failed, "Обновить")
+    assert title in recovered["text"], recovered["text"]
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory, Harness() as server:
@@ -453,20 +540,24 @@ def main():
             "RUST_BOT_REQUIRE_MIGRATED": "0", "RUST_BOT_DB": "data/test.sqlite3",
             "GAME_UPDATES_ENABLED": "false", **fixtures,
         }
-        with subprocess.Popen([binary], cwd=directory, env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as child:
-            try:
-                exercise(server)
-            except BaseException:
-                print(f"Fixture calls: {server.calls[-20:]}", file=sys.stderr)
-                raise
-            finally:
-                child.terminate()
-                _, err = child.communicate(timeout=10)
-                server.shutdown()
-                if err:
-                    print(err.decode(errors="replace"), file=sys.stderr)
-                assert child.returncode == 0
+        for scenario in (exercise, current_after_restart):
+            with subprocess.Popen([binary], cwd=directory, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                try:
+                    scenario(server)
+                except BaseException:
+                    print(f"Fixture calls: {server.calls[-20:]}", file=sys.stderr)
+                    raise
+                finally:
+                    child.terminate()
+                    _, err = child.communicate(timeout=10)
+                    if err:
+                        print(err.decode(errors="replace"), file=sys.stderr)
+                    assert child.returncode == 0
+            # Telegram has already consumed the first process's updates.
+            with server.updates_ready:
+                server.updates.clear()
+        server.shutdown()
     print("Offline session cards and navigation smoke passed")
 
 
