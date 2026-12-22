@@ -289,3 +289,8 @@ subprocess.run(
      sys.argv[1]],
     check=True,
 )
+subprocess.run(
+    [sys.executable, str(pathlib.Path(__file__).with_name("game_updates_off_smoke.py")),
+     sys.argv[1]],
+    check=True,
+)

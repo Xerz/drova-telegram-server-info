@@ -328,13 +328,20 @@ impl App {
                 });
             }
         };
+        let turning_off = cmd == "game_mode" && args == "off";
+        if turning_off {
+            let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+            self.store.set_game_mode(chat, "off", now)?;
+            subscription = self.store.notice(chat, "games")?;
+        }
         let feed = watcher.game_feed().await.ok();
         let mut message = None;
-        // Never edit saved choices after a failed catalog request.
+        // Turning off alerts is local. Other mode changes and edits still
+        // require the catalogue for this response.
         if let Some(feed) = &feed {
             let now = Utc::now().timestamp_millis() as f64 / 1000.0;
             match cmd {
-                "game_mode" if matches!(args, "off" | "all" | "all_supported" | "selected") => {
+                "game_mode" if matches!(args, "all" | "all_supported" | "selected") => {
                     self.store.set_game_mode(chat, args, now)?;
                 }
                 "game_add" | "game_remove" if game_id(args) => {
@@ -962,13 +969,15 @@ fn game_panel(
         }
     }
     let mut rows = vec![];
-    if feed.is_some() {
-        for (key, name) in MODES {
+    for (key, name) in MODES {
+        if key == "off" || feed.is_some() {
             rows.push(vec![button(
                 format!("{}{name}", if key == mode { "✓ " } else { "" }),
                 format!("um|c={key}|p={page}"),
             )]);
         }
+    }
+    if feed.is_some() {
         rows.push(vec![button(
             "Добавить игры моих станций в выбранные",
             format!("ub|p={page}"),

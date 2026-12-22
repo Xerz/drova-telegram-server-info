@@ -77,6 +77,10 @@ activate the chosen games. Existing choices keep activation timestamps and pendi
 notifications on additive edits. An idempotent repeat does not reset cursor or activation.
 The automatic station-following mode is not part of this one-time selection feature.
 
+The explicit Off action remains available even when the watcher catalogue is
+unavailable. It ends the current notification period locally, preserves the saved
+manual choices and cursor/acknowledgement history, and cancels pending game
+notifications. Catalogue recovery never re-enables alerts.
 
 Selecting a game includes supported linked launchers/resources. Shared launcher events
 are delivered once, eligible only after activation of at least one related game. Removal
