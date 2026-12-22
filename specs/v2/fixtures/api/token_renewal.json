@@ -1,0 +1,9 @@
+{
+  "owner": "fixture-owner",
+  "other_owner": "different-owner",
+  "initial": "fixture-old",
+  "success": {"proxyToken": "fixture-fresh"},
+  "invalid": {"proxyToken": ""},
+  "malformed": {"proxyToken": "bad\nheader"},
+  "station": "fixture-station"
+}

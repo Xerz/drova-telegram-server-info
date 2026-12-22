@@ -2,12 +2,12 @@ use crate::{notices::Watcher, telegram::Telegram};
 use anyhow::{Context, Result};
 use drova_telegram_rust::{
     command,
-    drova::{Drova, Rejected, Station, id},
+    drova::{Drova, Station, id, needs_token},
     export,
     store::{Profile, Store},
     view::{self, Catalog, View, button, html},
 };
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -59,7 +59,7 @@ pub fn commands() -> Vec<Value> {
 const EXPIRED: &str = "Подтверждение устарело. Сначала отправьте команду управления заново.";
 const STALE: &str = "Состояние уже изменилось. Обновите команду управления.";
 const MISSING: &str = "Команда не найдена. Используйте /help.";
-const UNAUTHORIZED: &str = "Токен недействителен. Подключите новый через /token.";
+pub(crate) const UNAUTHORIZED: &str = "Не удалось подтвердить доступ к Drova. Подключите аккаунт заново командой /token &lt;proxy_token&gt;.";
 
 fn feedback_mode(values: &BTreeMap<&str, &str>) -> Option<&'static str> {
     match (values.get("c"), values.get("m")) {
@@ -261,16 +261,7 @@ impl App {
                 None => Ok("Я понимаю только команды. Используйте /help.".into()),
             }
         };
-        let output = reply.unwrap_or_else(|err| {
-            if err
-                .downcast_ref::<Rejected>()
-                .is_some_and(|e| matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
-            {
-                UNAUTHORIZED.into()
-            } else {
-                view::UNAVAILABLE.into()
-            }
-        });
+        let output = reply.unwrap_or_else(|err| Self::navigation_error(&err).into());
         self.deliver(chat, edit, output).await
     }
 
@@ -616,19 +607,7 @@ impl App {
     }
 
     pub(crate) fn drova(&self, token: &str) -> Drova<'_> {
-        Drova {
-            base: &self.base,
-            http: &self.http,
-            token: token.to_owned(),
-            effects: self.telegram.effects.clone(),
-        }
-    }
-    pub(crate) fn save_renewed(&self, chat: i64, old: &str, current: &str) -> Result<()> {
-        if old != current {
-            self.store.renew(chat, old, current)?;
-        }
-        self.telegram.effects.renewing(false);
-        Ok(())
+        Drova::new(&self.base, &self.http, token, self.telegram.effects.clone())
     }
     pub(crate) async fn products(client: &mut Drova<'_>) -> Result<Catalog> {
         let products = client
@@ -695,17 +674,24 @@ impl App {
                 if args.is_empty() {
                     return Ok(UNAUTHORIZED.into());
                 }
+                let previous = self.store.profile(chat)?;
                 let mut client = self.drova(args);
+                if previous.token.as_deref() == Some(args) {
+                    // Re-entering the current token must also guard a lost renewal.
+                    client = client.bind(&self.store, chat, &previous)?;
+                }
                 let owner = client.account().await?.uuid;
                 let catalog = Self::products(&mut client).await?;
                 let stations = client.stations(&owner).await?;
                 self.store.connect(chat, &owner, &client.token)?;
-                self.telegram.effects.renewing(false);
                 self.catalog = catalog;
                 self.pending.retain(|_, p| p.chat != chat);
                 self.channel_drafts.remove(&chat);
                 self.nav.retain(|&(owner_chat, _), _| owner_chat != chat);
-                return Ok(view::start(&stations, None, self.store.profile(chat)?.limit).into());
+                let connected = self.store.profile(chat)?;
+                return Ok(
+                    view::start(&stations, connected.station.as_deref(), connected.limit).into(),
+                );
             }
             _ => {}
         }
@@ -721,7 +707,7 @@ impl App {
             }
             .into());
         };
-        let mut client = self.drova(token);
+        let mut client = self.drova(token).bind(&self.store, chat, &profile)?;
         let mut pending = None;
         let output = self
             .connected(
@@ -735,7 +721,6 @@ impl App {
                 &mut pending,
             )
             .await;
-        self.save_renewed(chat, token, &client.token)?;
         drop(client);
         if let Some((op, label)) = pending {
             return Ok(self.preview(chat, owner.to_string(), op, label).into());
@@ -830,11 +815,7 @@ impl App {
                 for (i, s) in stations.iter().enumerate() {
                     let line = match client.session_page(owner, Some(&s.uuid), 1).await {
                         Ok(list) => render_row(i + 1, s, list.first(), false),
-                        Err(e)
-                            if e.downcast_ref::<Rejected>().is_some_and(|e| {
-                                matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                            }) =>
-                        {
+                        Err(e) if needs_token(&e) => {
                             return Err(e);
                         }
                         Err(_) => render_row(i + 1, s, None, true),
@@ -1462,11 +1443,7 @@ impl App {
                 }),
                 false,
             ),
-            Err(e)
-                if e.downcast_ref::<Rejected>().is_some_and(|e| {
-                    matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                }) =>
-            {
+            Err(e) if needs_token(&e) => {
                 return Err(e);
             }
             Err(_) => (None, true),
@@ -1567,15 +1544,15 @@ impl App {
             return Ok("Отменено.".into());
         }
         let profile = self.store.profile(chat)?;
-        let (Some(token), Some(owner)) = (profile.token, profile.owner) else {
+        let (Some(token), Some(owner)) = (profile.token.as_deref(), profile.owner.as_deref())
+        else {
             return Ok(EXPIRED.into());
         };
         if owner != p.owner {
             return Ok(EXPIRED.into());
         }
-        let mut client = self.drova(&token);
-        let stations = client.stations(&owner).await?;
-        self.save_renewed(chat, &token, &client.token)?;
+        let mut client = self.drova(token).bind(&self.store, chat, &profile)?;
+        let stations = client.stations(owner).await?;
         let selected = profile
             .station
             .as_deref()
@@ -1619,13 +1596,12 @@ impl App {
                     return Ok(STALE.into());
                 };
                 let path = format!("/server-manager/servers/{station}");
-                let source = client.read(&path, &[("user_id", &owner)], true).await?;
+                let source = client.read(&path, &[("user_id", owner)], true).await?;
                 if source["description"].as_str() != Some(&expected)
                     || source["name"].as_str() != Some(&name)
                 {
                     return Ok(STALE.into());
                 }
-                self.save_renewed(chat, &token, &client.token)?;
                 client
                     .write_once(
                         reqwest::Method::PUT,
@@ -1644,7 +1620,7 @@ impl App {
                     return Ok(STALE.into());
                 };
                 let path = format!("/server-manager/serverproduct/list4edit2/{station}");
-                let products = client.read(&path, &[("user_id", &owner)], true).await?;
+                let products = client.read(&path, &[("user_id", owner)], true).await?;
                 let state = products
                     .as_array()
                     .and_then(|rows| rows.iter().find(|g| Self::product_id(g) == Some(&product)))
@@ -1652,7 +1628,6 @@ impl App {
                 if state != Some(expected) {
                     return Ok(STALE.into());
                 }
-                self.save_renewed(chat, &token, &client.token)?;
                 client
                     .write_once(
                         reqwest::Method::POST,
@@ -1666,12 +1641,11 @@ impl App {
                 "Настройка игры изменена.".into()
             }
             Operation::HideProductEverywhere { product, targets } => {
-                if Self::active_product_stations(&mut client, &owner, &stations, &product).await?
+                if Self::active_product_stations(&mut client, owner, &stations, &product).await?
                     != targets
                 {
                     return Ok(STALE.into());
                 }
-                self.save_renewed(chat, &token, &client.token)?;
                 let mut changed = 0usize;
                 for station in &targets {
                     if client.write_once(reqwest::Method::POST,&format!("/server-manager/serverproduct/set_enabled/{station}/{product}/false"),Some(&json!({}))).await.is_err(){

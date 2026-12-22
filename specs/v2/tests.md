@@ -60,7 +60,11 @@ No command handler is considered done without handler tests and renderer tests.
 - `/promocode <minutes>` validates integer minutes, issues one code and renders it monospace.
 - `/promocodes` lists unused codes monospace.
 - All export variants.
-- Token renewal on 401 with exactly one retry.
+- Observe committed credentials from another connection before the only retry.
+  Cover a subsequent 401, a failed read, an ambiguous refresh across restart,
+  a stale credential and a second chat that must remain usable.
+- Verify same-owner reconnect and account change with queued feedback and game
+  notifications, a suspended channel and a selected station.
 - Telegram HTML fallback.
 - BotFather command list starts with `/sessions`, `/current`, `/account_menu`, `/usage`,
   `/help`, contains every command once, and preserves all remaining commands.
