@@ -55,7 +55,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 chosen = seq in (1, 10001)
                 rows.append({"id": "steam:1" if chosen else "steam:2", "provider": "steam",
                              "title": f"entry-{seq}", "seq": seq, "stream_id": STREAM,
-                             "buildid": "123", "observed_at": OBSERVED})
+                             "buildid": "123", "observed_at": OBSERVED,
+                             "news_url": "https://store.steampowered.com/news/app/1"})
             return self.send_json({"events": rows, "has_more": end < 10001,
                                    "next_cursor": f"{STREAM}:{end}"})
         values = {"/accounting/myaccount": {"uuid": "fixture-owner"},
@@ -81,7 +82,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         elif action == "sendMessage":
             if "Бот подключен" in args["text"]:
                 bootstrap.set()
-            if "Обновления игр:" in args["text"]:
+            if args["text"].startswith("<b>Обновления игр в Steam</b>"):
                 deliveries.append(args["text"])
                 delivered.set()
         elif action not in {"setMyCommands", "deleteMessage"}:
@@ -112,7 +113,8 @@ with tempfile.TemporaryDirectory() as root:
         url = f"http://127.0.0.1:{server.server_port}"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         path = pathlib.Path(root, "fixture.sqlite3")
-        env = {**os.environ, "TELEGRAM_BOT_TOKEN": "123:fixture-only", "BOT_SECRET_KEY": KEY,
+        env = {**os.environ, "TZ": "UTC", "TELEGRAM_BOT_TOKEN": "123:fixture-only",
+               "BOT_SECRET_KEY": KEY,
                "TELEGRAM_API_BASE": url, "DROVA_BASE_URL": url,
                "STEAM_WATCHER_TOKEN": "fixture-only",
                "STEAM_WATCHER_URL": url, "RUST_PORT_TEST_NOTICE_SECONDS": "1",
@@ -161,7 +163,11 @@ with tempfile.TemporaryDirectory() as root:
                 assert rows == [(f"{STREAM}:1",), (f"{STREAM}:10001",)], rows
                 db.execute("UPDATE notice_events SET due=0 WHERE kind='games'")
             assert delivered.wait(5), "pending game events did not reach fake Telegram"
-            assert len(deliveries) == 1 and all(f"entry-{i}:" in deliveries[0] for i in [1, 10001])
+            assert deliveries == [
+                "<b>Обновления игр в Steam</b>\nОбнаружены: 2026-01-02 00:00–00:00\n\n"
+                '• <a href="https://store.steampowered.com/news/app/1">entry-10001</a>'
+                " — 00:00 · обновлений: 2"
+            ], deliveries
             def no_pending():
                 with sqlite3.connect(path) as db:
                     return (

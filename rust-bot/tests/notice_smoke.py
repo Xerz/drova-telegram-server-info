@@ -199,7 +199,7 @@ with tempfile.TemporaryDirectory() as root:
         url = f"http://127.0.0.1:{server.server_port}"
         threading.Thread(target=server.serve_forever,daemon=True).start()
         child=subprocess.Popen([str(pathlib.Path(sys.argv[1]).resolve())],cwd=root,
-            env={**os.environ,"TELEGRAM_BOT_TOKEN":"123:synthetic","BOT_SECRET_KEY":KEY,
+            env={**os.environ,"TZ":"Asia/Yekaterinburg","TELEGRAM_BOT_TOKEN":"123:synthetic","BOT_SECRET_KEY":KEY,
                 "TELEGRAM_API_BASE":url,"DROVA_BASE_URL":url,"RUST_PORT_TEST_NOTICE_SECONDS":"1",
                 "RUST_BOT_REQUIRE_MIGRATED":"0","RUST_BOT_DB":"data/drova-rust.sqlite3",
                 "GAME_UPDATES_ENABLED":"true","STEAM_WATCHER_TOKEN":"fake-watcher","STEAM_WATCHER_URL":url},
@@ -214,7 +214,7 @@ with tempfile.TemporaryDirectory() as root:
                 CHANNEL,
                 CHAT,
             ], events
-            assert not any("Synthetic game: new" in body for _,body in events), events
+            assert not any("Обновления игр в Steam" in body for _, body in events), events
             for target in [CHANNEL,CHAT]:
                 parts = [
                     body
@@ -242,7 +242,9 @@ with tempfile.TemporaryDirectory() as root:
                 '• <a href="https://store.steampowered.com/news/app/1">Synthetic game</a> — 23:14'
             )
             until = time.monotonic() + 8
-            while not any(body == expected_digest for _, body in events) and time.monotonic() < until:
+            while time.monotonic() < until:
+                if any(body == expected_digest for _, body in events):
+                    break
                 time.sleep(.05)
             assert [(chat, body) for chat, body in events if body == expected_digest] == [
                 (CHAT, expected_digest)
