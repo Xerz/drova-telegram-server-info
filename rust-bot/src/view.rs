@@ -130,18 +130,99 @@ pub fn title<'a>(s: &'a Session, catalog: &'a Catalog) -> &'a str {
         .or(s.product_id.as_deref())
         .unwrap_or("Игра неизвестна")
 }
-pub fn current_session_label(
+pub fn current_station_label(station: &Station) -> String {
+    let published = station.published == Some(true);
+    let marker = if published { "🌐" } else { "🔒" };
+    let mut label = format!("{marker} {}", html(&station.name));
+    if !published {
+        label.push_str(" · скрыта");
+    }
+    if !station.status.is_empty()
+        && !matches!(station.status.as_str(), "LISTEN" | "HANDSHAKE" | "BUSY")
+    {
+        label.push_str(" · ");
+        label.push_str(&html(&station.status));
+    }
+    if station
+        .groups_list
+        .iter()
+        .any(|g| g.to_ascii_lowercase().contains("trial"))
+    {
+        label.push_str(" · Trial");
+    }
+    label
+}
+
+pub fn current_session_renderer(
+    catalog: &Catalog,
+    timezone: chrono_tz::Tz,
+    now: i64,
+) -> impl Fn(&Session) -> String + '_ {
+    let geo = crate::geoip::GeoIp::configured();
+    move |session| current_session_label(session, catalog, timezone, now, &geo)
+}
+
+fn current_session_label(
     session: &Session,
     catalog: &Catalog,
     timezone: chrono_tz::Tz,
     now: i64,
+    geo: &crate::geoip::GeoIp,
 ) -> String {
+    let title = session.product_id.as_ref().and_then(|id| catalog.get(id));
     let mut label = format!(
-        "<b>{}</b> · {} · {} мин",
-        html(title(session, catalog)),
-        stamp_in(session.created_on, timezone),
-        duration(session, now) / 60
+        "<b>{}</b>",
+        html(title.map_or("Неизвестная игра", String::as_str))
     );
+    let billing = session.billing_type.as_deref().unwrap_or("").to_lowercase();
+    let mut status = session.status.as_deref().unwrap_or("").to_lowercase();
+    if status.is_empty() && session.finished_on.is_none() {
+        status = "active".into();
+    }
+    if !billing.is_empty() {
+        let icon = match billing.as_str() {
+            "trial" => "🧪",
+            "prepaid" => "💳",
+            "subscription" => "🔁",
+            _ => "💰",
+        };
+        label.push_str(&format!(" · {icon} {}", html(&billing)));
+    }
+    if !status.is_empty() {
+        let icon = match status.as_str() {
+            "active" => "🟢",
+            "finished" => "✅",
+            "aborted" => "⛔",
+            _ => "ℹ️",
+        };
+        let sep = if billing.is_empty() { " · " } else { " " };
+        label.push_str(&format!("{sep}{icon} {}", html(&status)));
+    }
+    let elapsed = duration(session, now);
+    let minutes = elapsed / 60 % 60;
+    let hours = elapsed / 3600 % 24;
+    let days = elapsed / 86400;
+    let span = match elapsed {
+        0..=59 => format!("{elapsed} сек"),
+        60..=3599 => format!("{minutes} мин"),
+        3600..=86399 => format!("{hours} ч {minutes} мин"),
+        _ => format!("{days} д {hours} ч {minutes} мин"),
+    };
+    label.push_str(&format!(
+        " · {} · {span}",
+        local_time(session.created_on, timezone, "%H:%M")
+    ));
+    if let Some(addr) = session
+        .creator_ip
+        .as_deref()
+        .and_then(|raw| raw.parse().ok())
+    {
+        let (city, asn) = geo.names(addr);
+        for name in [city, asn].into_iter().flatten() {
+            label.push_str(" · ");
+            label.push_str(&html(name));
+        }
+    }
     if let Some(client) = session.client_id.as_deref().map(str::trim)
         && let Some(first) = client.chars().next()
     {
@@ -466,6 +547,7 @@ mod session_card_tests {
             allow_desktop: None,
             disable_updates: None,
             city_name: None,
+            groups_list: Vec::new(),
         }];
         let items = vec![item; 6];
         let render = |page, short| {

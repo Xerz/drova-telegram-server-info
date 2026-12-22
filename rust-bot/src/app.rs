@@ -813,19 +813,16 @@ impl App {
             "station_manage" => view::picker(&stations, page, true, false).into(),
             "current" => {
                 let mut lines = Vec::new();
+                let render_session = view::current_session_renderer(
+                    &self.catalog,
+                    timezone,
+                    chrono::Utc::now().timestamp_millis(),
+                );
                 for (i, s) in stations.iter().enumerate() {
-                    let state = s.published.map_or("○", |v| if v { "🟢" } else { "⚪" });
                     let last = match client.session_page(owner, Some(&s.uuid), 1).await {
                         Ok(list) => list
                             .first()
-                            .map(|session| {
-                                view::current_session_label(
-                                    session,
-                                    &self.catalog,
-                                    timezone,
-                                    chrono::Utc::now().timestamp_millis(),
-                                )
-                            })
+                            .map(&render_session)
                             .unwrap_or_else(|| "нет сессий".into()),
                         Err(e)
                             if e.downcast_ref::<Rejected>().is_some_and(|e| {
@@ -836,7 +833,11 @@ impl App {
                         }
                         Err(_) => "ошибка загрузки".into(),
                     };
-                    lines.push(format!("{}. {state} {} · {last}", i + 1, html(&s.name)));
+                    lines.push(format!(
+                        "{}. {} · {last}",
+                        i + 1,
+                        view::current_station_label(s)
+                    ));
                 }
                 View {
                     text: if lines.is_empty() {

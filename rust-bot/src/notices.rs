@@ -7,7 +7,7 @@ use drova_telegram_rust::{
     view::{self, Catalog, View, button, html},
 };
 use reqwest::{Client, StatusCode, redirect};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use url::{Host, Url};
@@ -456,7 +456,7 @@ impl App {
                                 .filter_map(|row| Self::game_event(row, sub))
                                 .collect::<Vec<_>>();
                             let due = (now.div_euclid(3600) + 1) * 3600;
-                            self.store.ingest_page_with_game_details(
+                            self.store.ingest_page(
                                 sub.chat,
                                 &sub.kind,
                                 &rows,
@@ -545,7 +545,12 @@ impl App {
                 if self.telegram.effects.stop_notices() {
                     return Ok(());
                 }
-                if self.telegram.send_html(chat, &content).await.is_ok() {
+                let sent = if content.encode_utf16().count() > 3900 {
+                    self.telegram.show(chat, None, content.into()).await
+                } else {
+                    self.telegram.send_html(chat, &content).await
+                };
+                if sent.is_ok() {
                     for item in chunk {
                         self.store
                             .sent(item)
@@ -601,7 +606,7 @@ impl App {
             timezone,
         })
     }
-    fn game_event(row: &Value, sub: &Notice) -> Option<(String, String, Option<String>)> {
+    fn game_event(row: &Value, sub: &Notice) -> Option<(String, String)> {
         let id = row["id"].as_str().filter(|s| game_id(s))?;
         let mode = sub.mode.as_str();
         let kind = row["kind"].as_str().unwrap_or("game");
@@ -662,17 +667,14 @@ impl App {
                 .unwrap_or_default(),
             65,
         ));
-        let details = GameDetails::from_event(row, id, provider, kind, seq)
-            .and_then(|x| serde_json::to_string(&x).ok());
-        Some((
-            format!("{stream}:{seq}"),
-            format!("• {name}: {build}"),
-            details,
-        ))
+        let body = GameDetails::from_event(row, id, provider, kind, seq).map_or_else(
+            || format!("• {name}: {build}"),
+            |event| event.rollback_html(),
+        );
+        Some((format!("{stream}:{seq}"), body))
     }
 }
 
-#[derive(Deserialize, Serialize)]
 struct GameDetails {
     id: String,
     title: String,
@@ -693,17 +695,10 @@ impl GameDetails {
         if raw_title.chars().count() > 160 {
             title.push('…');
         }
-        let url = row["news_url"]
-            .as_str()
-            .filter(|url| url.len() <= 512)
-            .and_then(|url| Url::parse(url).ok())
-            .filter(|url| {
-                matches!(url.scheme(), "https" | "http")
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            })
-            .map(|url| url.to_string());
+        if !game_id(provider) || !matches!(kind, "game" | "launcher" | "resources") {
+            return None;
+        }
+        let url = row["news_url"].as_str().and_then(Self::valid_url);
         Some(Self {
             id: id.into(),
             title,
@@ -722,17 +717,101 @@ impl GameDetails {
         })
     }
 
-    fn line(&self, time: chrono::DateTime<chrono_tz::Tz>, count: usize) -> String {
+    fn valid_url(raw: &str) -> Option<String> {
+        if raw.len() > 512 {
+            return None;
+        }
+        let url = Url::parse(raw).ok()?;
+        (url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then(|| url.to_string())
+    }
+
+    fn linked_title(&self) -> String {
         let title = html(&self.title);
         let link = self
             .url
             .as_deref()
             .map(|url| html(url).replace('"', "&quot;"))
             .filter(|url| url.encode_utf16().count() <= 700);
-        let linked = link.map_or_else(
+        link.map_or_else(
             || title.clone(),
             |url| format!("<a href=\"{url}\">{title}</a>"),
-        );
+        )
+    }
+
+    // Keep an ordinary, readable Telegram HTML body on disk: the previous bot can still
+    // deliver it after rollback. Only public watcher fields are stored, and the schema,
+    // event key, scheduling and retries are unchanged.
+    fn rollback_html(&self) -> String {
+        let observed = DateTime::<Utc>::from_timestamp_millis(self.observed)
+            .expect("validated watcher timestamp");
+        format!(
+            "• <b>{}</b> · <code>{}</code>\n<i>Обнаружено (UTC): {} · {} · {} · {}</i>",
+            self.linked_title(),
+            html(&self.version),
+            observed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            self.id,
+            self.provider,
+            self.kind,
+        )
+    }
+
+    fn from_queued(body: &str, key: &str) -> Option<Self> {
+        fn unescape(s: &str) -> String {
+            s.replace("&quot;", "\"")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&")
+        }
+        if body.len() > 8192 {
+            return None;
+        }
+        let (_, seq) = key.rsplit_once(':')?;
+        let seq = seq.parse().ok()?;
+        let (line, meta) = body
+            .strip_prefix("• <b>")?
+            .split_once("\n<i>Обнаружено (UTC): ")?;
+        let (title, version) = line.strip_suffix("</code>")?.split_once("</b> · <code>")?;
+        let (title, url) = if let Some(anchor) = title.strip_prefix("<a href=\"") {
+            let (href, text) = anchor.strip_suffix("</a>")?.split_once("\">")?;
+            (text, Some(Self::valid_url(&unescape(href))?))
+        } else {
+            (title, None)
+        };
+        let mut fields = meta.strip_suffix("</i>")?.split(" · ");
+        let observed = DateTime::parse_from_rfc3339(fields.next()?)
+            .ok()?
+            .timestamp_millis();
+        let id = fields.next().filter(|s| game_id(s))?.to_owned();
+        let provider = fields.next().filter(|s| game_id(s))?.to_owned();
+        let kind = fields
+            .next()
+            .filter(|s| matches!(*s, "game" | "launcher" | "resources"))?
+            .to_owned();
+        if fields.next().is_some() {
+            return None;
+        }
+        let event = Self {
+            id,
+            title: unescape(title),
+            provider,
+            kind,
+            version: unescape(version),
+            url,
+            observed,
+            seq,
+        };
+        (event.title.chars().count() <= 161
+            && event.version.chars().count() <= 100
+            && event.rollback_html() == body)
+            .then_some(event)
+    }
+
+    fn line(&self, time: chrono::DateTime<chrono_tz::Tz>, count: usize) -> String {
+        let linked = self.linked_title();
         let mut line = format!("• {linked} — {}", time.format("%H:%M"));
         if self.provider != "steam" {
             let provider = match self.provider.as_str() {
@@ -782,11 +861,7 @@ fn game_digest(items: &[QueuedNotice], tz: chrono_tz::Tz) -> Vec<(String, Vec<&Q
     let mut span = None::<(i64, i64)>;
     let mut steam_only = true;
     for item in items {
-        let event = item
-            .game_details
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<GameDetails>(json).ok())
-            .filter(|e| DateTime::<Utc>::from_timestamp_millis(e.observed).is_some());
+        let event = GameDetails::from_queued(&item.text, &item.key);
         if let Some(event) = event {
             let at = event.observed;
             span = Some(span.map_or((at, at), |(lo, hi)| (at.min(lo), at.max(hi))));
@@ -800,18 +875,24 @@ fn game_digest(items: &[QueuedNotice], tz: chrono_tz::Tz) -> Vec<(String, Vec<&Q
         }
     }
     let mut parts = Vec::new();
-    for chunk in legacy.chunks(10) {
-        parts.push((
-            format!(
-                "Обновления игр:\n{}",
-                chunk
-                    .iter()
-                    .map(|i| i.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-            chunk.to_vec(),
-        ));
+    let mut old_message = "Обновления игр:".to_owned();
+    let mut old_items = Vec::new();
+    for item in legacy {
+        if !old_items.is_empty()
+            && (old_items.len() == 10
+                || old_message.encode_utf16().count() + item.text.encode_utf16().count() + 1 > 3900)
+        {
+            parts.push((
+                std::mem::replace(&mut old_message, "Обновления игр:".to_owned()),
+                std::mem::take(&mut old_items),
+            ));
+        }
+        old_message.push('\n');
+        old_message.push_str(&item.text);
+        old_items.push(item);
+    }
+    if !old_items.is_empty() {
+        parts.push((old_message, old_items));
     }
     let Some((start, end)) = span else {
         return parts;
@@ -1095,6 +1176,42 @@ mod tests {
     }
 
     #[test]
+    fn stored_game_body_round_trips_escaped_text_and_rejects_malformed_metadata() {
+        let title = "Fixture </b> &lt; & \" Ω";
+        let version = "3 </code> &quot;";
+        let details = GameDetails::from_event(
+            &json!({"title":title,"version":version,"observed_at":"2026-01-02T00:00:00Z",
+                    "news_url":"https://example.invalid/?x=1&y=2"}),
+            "hoyo:example",
+            "hoyo",
+            "game",
+            7,
+        )
+        .unwrap();
+        let body = details.rollback_html();
+        assert!(body.contains("&lt;/b&gt; &amp;lt; &amp; \" Ω"));
+        assert!(body.contains("x=1&amp;y=2"));
+        let decoded = GameDetails::from_queued(&body, "fixture:7").unwrap();
+        assert_eq!(
+            (
+                decoded.title.as_str(),
+                decoded.version.as_str(),
+                decoded.seq
+            ),
+            (title, version, 7)
+        );
+        assert_eq!(decoded.rollback_html(), body);
+        assert!(
+            GameDetails::from_queued(&body.replace("hoyo:example", "bad object"), "fixture:7")
+                .is_none()
+        );
+        assert!(
+            GameDetails::from_queued(&body.replace("https:", "javascript:"), "fixture:7").is_none()
+        );
+        assert!(GameDetails::from_queued("• Old: 42", "fixture:7").is_none());
+    }
+
+    #[test]
     fn game_digest_preserves_legacy_rows_and_groups_updates_after_restart() -> Result<()> {
         use drova_telegram_rust::store::Store;
         let dir = tempfile::tempdir()?;
@@ -1112,10 +1229,6 @@ mod tests {
             1,
         )?;
         drop(db);
-        // Model the immediately preceding schema, including an unsent old-format row.
-        let old = rusqlite::Connection::open(&path)?;
-        old.execute_batch("ALTER TABLE notice_events DROP COLUMN game_details")?;
-        drop(old);
         let db = Store::open(&path, &key)?;
         let sub = db.notice(5, "games")?.unwrap();
         let mk = |seq: u64, time: &str, version: &str| {
@@ -1133,16 +1246,26 @@ mod tests {
         .filter_map(|row| App::game_event(row, &sub))
         .collect();
         assert_eq!(rows.len(), 2);
-        db.ingest_page_with_game_details(5, "games", &rows, None, 1, true)?;
+        db.ingest_page(5, "games", &rows, None, 1, true)?;
         drop(db);
-        // The old reader still sees its original HTML body after rollback.
+        // The previous reader can consume the new row as ordinary Telegram HTML.
         let old = rusqlite::Connection::open(&path)?;
         let rollback: String = old.query_row(
             "SELECT body FROM notice_events WHERE event_key='test:3'",
             [],
             |r| r.get(0),
         )?;
-        assert_eq!(rollback, "• Test &amp; Co: 2.0");
+        assert_eq!(
+            rollback,
+            "• <b><a href=\"https://example.invalid/news?a=1&amp;b=2\">Test &amp; Co</a></b> · <code>2.0</code>\n<i>Обнаружено (UTC): 2026-12-15T19:01:00.000Z · hoyo:test · hoyo · game</i>"
+        );
+        let old_schema: i64 = old.query_row(
+            "SELECT count(*) FROM pragma_table_info('notice_events')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(old_schema, 7);
+
         drop(old);
         let db = Store::open(&path, &key)?;
         let pending = db.outbox(1)?;
@@ -1181,7 +1304,7 @@ mod tests {
             "provider":"nte", "kind":if seq == 1 { "launcher" } else { "resources" },
             "title":format!("{seq}: {}", "😀&".repeat(90)), "version":"1.0", "news_url":"javascript:bad"
         }), &sub)).collect();
-        db.ingest_page_with_game_details(5, "games", &rows, None, 1, true)?;
+        db.ingest_page(5, "games", &rows, None, 1, true)?;
         let pending = db.outbox(1)?;
         let parts = game_digest(&pending, chrono_tz::UTC);
         assert!(parts.len() > 1);
@@ -1265,9 +1388,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(rows.len(), 2);
         let cursor = "00000000-0000-0000-0000-000000000001:2";
-        db.ingest_page_with_game_details(5, "games", &rows[..1], Some(&rows[0].0), 10, true)?;
+        db.ingest_page(5, "games", &rows[..1], Some(&rows[0].0), 10, true)?;
         assert!(db.outbox(10)?.is_empty());
-        db.ingest_page_with_game_details(5, "games", &rows, Some(cursor), 20, true)?;
+        db.ingest_page(5, "games", &rows, Some(cursor), 20, true)?;
         drop(db);
 
         let db = Store::open(&path, &key)?;
@@ -1275,13 +1398,13 @@ mod tests {
             db.notice(5, "games")?.unwrap().cursor.as_deref(),
             Some(cursor)
         );
-        db.ingest_page_with_game_details(5, "games", &rows, Some(cursor), 20, true)?;
+        db.ingest_page(5, "games", &rows, Some(cursor), 20, true)?;
         let pending = db.outbox(20)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].key, cursor);
         assert!(pending[0].text.contains("Hub &amp; Co"));
         db.sent(&pending[0])?;
-        db.ingest_page_with_game_details(5, "games", &rows, Some(cursor), 20, true)?;
+        db.ingest_page(5, "games", &rows, Some(cursor), 20, true)?;
         assert!(db.outbox(20)?.is_empty());
         Ok(())
     }

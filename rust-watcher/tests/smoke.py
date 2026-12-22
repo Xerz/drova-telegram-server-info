@@ -145,7 +145,8 @@ def pair_with_bot(directory, port, event):
                         ).fetchall()
 
                     keys = wait_for(queued, child)
-                    assert keys == [(f"{STREAM}:42", f"• B: {event['buildid']}")], keys
+                    assert [key for key, _ in keys] == [f"{STREAM}:42"], keys
+                    assert f"<code>{event['buildid']}</code>" in keys[0][1], keys
                     assert conn.execute(
                         "SELECT cursor FROM notice_subscriptions WHERE kind='games'"
                     ).fetchone() == (f"{STREAM}:42",)

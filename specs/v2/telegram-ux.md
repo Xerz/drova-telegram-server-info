@@ -171,6 +171,11 @@
   panel headed by the station name. The panel does not duplicate publication,
   desktop or updates status as text lines; those states are represented directly by
   emoji buttons.
+- `/current` is a compact numbered list. Show public/hidden markers, visibility and
+  non-online state badges (plus Trial when applicable). A session shows a bold game
+  title, billing and status together, local HH:MM and elapsed time, optional city
+  and network organization, and only the masked client ID suffix when present.
+  Never display the raw IP or full client ID in this view.
 - If the station-management picker was opened from `/current`, picker and station
   panel include a `Back to current status` button.
 - Station picker and game picker both paginate; callbacks may carry a station id or

@@ -131,9 +131,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         routes = {
             "/accounting/myaccount": {"uuid": "test-owner"},
             "/server-manager/servers": [
-                {"uuid": "alpha", "name": "Альфа & <1>", "state": "ONLINE",
+                {"uuid": "alpha", "name": "Альфа & <1>", "state": "BUSY",
                  "published": True, "allow_desktop": False},
-                {"uuid": "beta", "name": "Бета", "state": "ONLINE", "published": True},
+                {"uuid": "beta", "name": "Бета", "state": "UNVERIFIED", "published": False},
             ],
             "/server-manager/serverproduct/list4edit2/alpha": [
                 {"productId": "game", "name": "Game <demo>", "enabled": True},
@@ -264,6 +264,14 @@ def exercise(server):
     clamped = click(server, second_page, "Обновить")
     assert "стр. 1" in clamped["text"] and "стр. 2" not in clamped["text"]
     dashboard = server.command("/current")
+    for expected in (
+        "1. 🌐 Альфа &amp; &lt;1&gt; · <b>Game &lt;demo&gt;</b>",
+        "💳 prepaid ✅ finished · 00:01 · 6 мин",
+        "Пример &lt;Сеть&gt; · <code>…ient-0</code>",
+        "2. 🔒 Бета · скрыта · UNVERIFIED · нет сессий",
+    ):
+        assert expected in dashboard["text"], dashboard["text"]
+    assert "2026-05-18" not in dashboard["text"]
     assert "<code>…ient-0</code>" in dashboard["text"]
     assert "synthetic-client-0" not in dashboard["text"]
     assert "2001:db8::1" not in dashboard["text"]
