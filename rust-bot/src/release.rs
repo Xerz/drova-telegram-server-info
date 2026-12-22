@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 struct Flags {
     stopping: Cell<bool>,
     ambiguous: Cell<bool>,
-    renewing: Cell<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -35,15 +34,8 @@ impl Effects {
             f.ambiguous.set(true);
         }
     }
-    pub fn renewing(&self, active: bool) {
-        if let Some(f) = &self.0 {
-            f.renewing.set(active);
-        }
-    }
     fn unresolved(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|f| f.ambiguous.get() || f.renewing.get())
+        self.0.as_ref().is_some_and(|f| f.ambiguous.get())
     }
     pub fn stop_notices(&self) -> bool {
         self.unresolved() || self.0.as_ref().is_some_and(|f| f.stopping.get())

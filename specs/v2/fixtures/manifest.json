@@ -1,5 +1,6 @@
 {
   "api": {
+    "token_renewal.json": "Synthetic credential rotation, isolation and reconnect cases.",
     "account.json": "Authenticated account parsing and token validation success path.",
     "products_full.json": "Public product catalog parsing and product title cache tests.",
     "servers.json": "Station list parsing, station picker, station cache, current dashboard tests.",
