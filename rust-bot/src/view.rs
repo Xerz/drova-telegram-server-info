@@ -130,10 +130,9 @@ pub fn title<'a>(s: &'a Session, catalog: &'a Catalog) -> &'a str {
         .or(s.product_id.as_deref())
         .unwrap_or("Игра неизвестна")
 }
-pub fn current_station_label(station: &Station) -> String {
+fn current_station_label(station: &Station) -> String {
     let published = station.published == Some(true);
-    let marker = if published { "🌐" } else { "🔒" };
-    let mut label = format!("{marker} {}", html(&station.name));
+    let mut label = html(&station.name);
     if !published {
         label.push_str(" · скрыта");
     }
@@ -153,13 +152,50 @@ pub fn current_station_label(station: &Station) -> String {
     label
 }
 
-pub fn current_session_renderer(
+pub fn current_row_renderer(
     catalog: &Catalog,
     timezone: chrono_tz::Tz,
     now: i64,
-) -> impl Fn(&Session) -> String + '_ {
+) -> impl Fn(usize, &Station, Option<&Session>, bool) -> String + '_ {
     let geo = crate::geoip::GeoIp::configured();
-    move |session| current_session_label(session, catalog, timezone, now, &geo)
+    move |index, station, session, failed| {
+        let marker = if station.published == Some(true) {
+            "🌐"
+        } else {
+            "🔒"
+        };
+        let (icons, last, active) = if let Some(session) = session {
+            current_session_label(session, catalog, timezone, now, &geo)
+        } else {
+            (
+                String::new(),
+                if failed {
+                    "ошибка загрузки"
+                } else {
+                    "нет сессий"
+                }
+                .into(),
+                false,
+            )
+        };
+        let mut line = format!(
+            "{index}. {marker}{icons} {} · {last}",
+            current_station_label(station)
+        )
+        .replace(['\r', '\n'], " ");
+        // Telegram forbids code entities nested inside these styles. All row content
+        // is escaped plain text, so the complete row can carry independent styles.
+        if active {
+            line = format!("<b>{line}</b>");
+        }
+        if station.status.eq_ignore_ascii_case("OFFLINE") {
+            line = format!("<s>{line}</s>");
+        }
+        if station.published != Some(true) {
+            line = format!("<i>{line}</i>");
+        }
+        line
+    }
 }
 
 fn current_session_label(
@@ -168,12 +204,10 @@ fn current_session_label(
     timezone: chrono_tz::Tz,
     now: i64,
     geo: &crate::geoip::GeoIp,
-) -> String {
+) -> (String, String, bool) {
     let title = session.product_id.as_ref().and_then(|id| catalog.get(id));
-    let mut label = format!(
-        "<b>{}</b>",
-        html(title.map_or("Неизвестная игра", String::as_str))
-    );
+    let mut label = html(title.map_or("Неизвестная игра", String::as_str));
+    let mut icons = String::new();
     let billing = session.billing_type.as_deref().unwrap_or("").to_lowercase();
     let mut status = session.status.as_deref().unwrap_or("").to_lowercase();
     if status.is_empty() && session.finished_on.is_none() {
@@ -186,7 +220,8 @@ fn current_session_label(
             "subscription" => "🔁",
             _ => "💰",
         };
-        label.push_str(&format!(" · {icon} {}", html(&billing)));
+        icons.push_str(&format!(" {icon}"));
+        label.push_str(&format!(" · {}", html(&billing)));
     }
     if !status.is_empty() {
         let icon = match status.as_str() {
@@ -195,8 +230,8 @@ fn current_session_label(
             "aborted" => "⛔",
             _ => "ℹ️",
         };
-        let sep = if billing.is_empty() { " · " } else { " " };
-        label.push_str(&format!("{sep}{icon} {}", html(&status)));
+        icons.push_str(&format!(" {icon}"));
+        label.push_str(&format!(" · {}", html(&status)));
     }
     let elapsed = duration(session, now);
     let minutes = elapsed / 60 % 60;
@@ -228,9 +263,9 @@ fn current_session_label(
     {
         // Always hide at least one character, even for an unusually short ID.
         let suffix = mask(&client[first.len_utf8()..]);
-        label.push_str(&format!(" · <code>{}</code>", card_field(&suffix, 43)));
+        label.push_str(&format!(" · {}", card_field(&suffix, 43)));
     }
-    label
+    (icons, label, status == "active")
 }
 
 fn long_session(s: &Session, now: i64) -> bool {

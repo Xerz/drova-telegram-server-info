@@ -172,9 +172,14 @@
   desktop or updates status as text lines; those states are represented directly by
   emoji buttons.
 - `/current` is a compact numbered list. Show public/hidden markers, visibility and
-  non-online state badges (plus Trial when applicable). A session shows a bold game
-  title, billing and status together, local HH:MM and elapsed time, optional city
-  and network organization, and only the masked client ID suffix when present.
+  non-online state badges (plus Trial when applicable). Group publication, billing
+  and session-status emoji at the left before the station name. After the game title,
+  keep billing and status as separate text fields, then local HH:MM and elapsed time,
+  optional city/network organization and only the masked client ID suffix. The whole
+  numbered row is bold for an active session, struck through for an explicitly OFFLINE
+  station, and italic for a hidden station; combine these independently. The suffix
+  uses ordinary escaped text so it can share the row styling. Preserve row styling
+  across text pages when complete rows fit the message budget.
   Never display the raw IP or full client ID in this view. Resolve the product title
   from the same catalog as `/sessions`, including for saved profiles after restart.
 - If the station-management picker was opened from `/current`, picker and station
