@@ -61,6 +61,16 @@ search/pagination controls. Unavailable watcher data shows an explicit warning a
 a refresh button; unknown coverage is not shown as a successful zero count. The
 Rust inline panel preserves its search and page during navigation and refresh.
 
+The game panel sorts saved manual selections first (each group alphabetically), even
+when All or Off is active. Manual add/remove changes only the saved set; selecting a
+mode explicitly activates it. Existing choices keep activation timestamps and pending
+notifications on additive edits. An idempotent repeat does not reset cursor or activation.
+
+The explicit Off action remains available even when the watcher catalogue is
+unavailable. It ends the current notification period locally, preserves the saved
+manual choices and cursor/acknowledgement history, and cancels pending game
+notifications. Catalogue recovery never re-enables alerts.
+
 Selecting a game includes supported linked launchers/resources. Shared launcher events
 are delivered once, eligible only after activation of at least one related game. Removal
 of the last eligible relation discards pending events; removing one of several keeps them.

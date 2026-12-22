@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use drova_telegram_rust::{
     drova::{Session, Station},
-    store::{Notice, QueuedNotice},
+    store::{Notice, QueuedNotice, saved_game_selection},
     view::{self, Catalog, View, button, html},
 };
 use reqwest::{Client, StatusCode, redirect};
@@ -26,6 +26,8 @@ struct FeedPage {
 #[derive(Deserialize)]
 struct GameFeed {
     games: Vec<Value>,
+    #[serde(default)]
+    objects: Vec<Value>,
     #[serde(default)]
     providers: std::collections::BTreeMap<String, ProviderStatus>,
     catalog_updated_at: Option<String>,
@@ -316,54 +318,73 @@ impl App {
             .and_then(|tz| tz.parse().ok())
             .unwrap_or_else(view::timezone);
         let mut subscription = self.store.notice(chat, "games")?;
+        let selected = match saved_game_selection(subscription.as_ref()) {
+            Ok(choices) => choices,
+            Err(_) => {
+                return Ok(View {
+                    text: "Не удалось прочитать список выбранных игр. Изменения не внесены.".into(),
+                    rows: vec![vec![button("Обновить", format!("up|p={page}"))]],
+                });
+            }
+        };
+        let turning_off = cmd == "game_mode" && args == "off";
+        if turning_off {
+            let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+            self.store.set_game_mode(chat, "off", now)?;
+            subscription = self.store.notice(chat, "games")?;
+        }
         let feed = watcher.game_feed().await.ok();
-        // Keep the existing mutation policy: never make mode or selection writes
-        // after a failed catalog request. The read-only panel can still explain why.
+        // Turning off alerts is local. Other mode changes and edits still
+        // require the catalogue for this response.
         if let Some(feed) = &feed {
-            let mode = subscription
-                .as_ref()
-                .map(|s| s.mode.as_str())
-                .unwrap_or("off");
+            let now = Utc::now().timestamp_millis() as f64 / 1000.0;
             match cmd {
-                "game_mode" if matches!(args, "off" | "all" | "all_supported" | "selected") => {
-                    if args != "selected" || !mode.starts_with("selected:") {
-                        let mode = if args == "selected" {
-                            "selected:"
-                        } else {
-                            args
-                        };
-                        self.store.set_notice(chat, "games", chat, mode)?;
-                    }
+                "game_mode" if matches!(args, "all" | "all_supported" | "selected") => {
+                    self.store.set_game_mode(chat, args, now)?;
                 }
                 "game_add" | "game_remove" if game_id(args) => {
                     if !feed.games.iter().any(|g| g["id"] == args)
-                        && !(cmd == "game_remove"
-                            && mode
-                                .strip_prefix("selected:")
-                                .is_some_and(|ids| ids.split(',').any(|id| id == args)))
+                        && !(cmd == "game_remove" && selected.contains(args))
                     {
                         return Ok("Игра не найдена в каталоге.".into());
                     }
-                    let mut selected = mode
-                        .strip_prefix("selected:")
-                        .unwrap_or("")
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect::<std::collections::BTreeSet<_>>();
-                    if cmd == "game_remove" {
-                        selected.remove(args);
-                    } else {
-                        selected.insert(args.into());
+                    let mut cancel = Vec::new();
+                    if cmd == "game_remove"
+                        && selected.contains(args)
+                        && subscription
+                            .as_ref()
+                            .is_some_and(|s| s.mode.starts_with("selected:"))
+                    {
+                        for (key, body) in self.store.pending_game_events(chat)? {
+                            let Some(event) = GameDetails::from_queued(&body, &key) else {
+                                continue;
+                            };
+                            let cancel_event = if event.kind == "game" {
+                                event.id == args
+                            } else {
+                                feed.objects
+                                    .iter()
+                                    .find(|g| g["id"] == event.id)
+                                    .and_then(|g| g["related_games"].as_array())
+                                    .is_some_and(|related| {
+                                        related.iter().any(|g| g.as_str() == Some(args))
+                                            && related
+                                                .iter()
+                                                .all(|g| g.as_str().is_some_and(game_id))
+                                            && !related
+                                                .iter()
+                                                .filter_map(Value::as_str)
+                                                .any(|id| id != args && selected.contains(id))
+                                    })
+                            };
+                            if cancel_event {
+                                cancel.push(key);
+                            }
+                        }
                     }
-                    if selected.len() > 200 {
-                        return Ok("Лимит выбранных игр: 200.".into());
-                    }
-                    let mode = format!(
-                        "selected:{}",
-                        selected.into_iter().collect::<Vec<_>>().join(",")
-                    );
-                    self.store.set_notice(chat, "games", chat, &mode)?;
+                    let ids = [args.to_owned()].into_iter().collect();
+                    self.store
+                        .edit_game_selection(chat, &ids, cmd == "game_add", now, &cancel)?;
                 }
                 _ => {}
             }
@@ -704,12 +725,7 @@ fn game_panel(
     } else {
         raw_mode
     };
-    let selected = raw_mode
-        .strip_prefix("selected:")
-        .unwrap_or("")
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .collect::<std::collections::BTreeSet<_>>();
+    let selected = saved_game_selection(subscription).unwrap_or_default();
     let mode_label = MODES
         .iter()
         .find(|(key, _)| *key == mode)
@@ -725,7 +741,7 @@ fn game_panel(
         lines.push("Рассылка приостановлена.".into());
     }
     if mode == "off" {
-        lines.push("Отметьте игры для подписки или подпишитесь на все. Выбор игры включает режим «Выбранные игры».".into());
+        lines.push("Отметьте игры и включите «Выбранные игры» или подпишитесь на все.".into());
     }
     let stale = |timestamp: Option<&str>| {
         timestamp
@@ -778,9 +794,27 @@ fn game_panel(
     }
     let search = label(search, 100);
     let query = search.to_lowercase();
+    let stale_games = feed
+        .map(|feed| {
+            selected
+                .iter()
+                .filter(|id| {
+                    !feed
+                        .games
+                        .iter()
+                        .any(|g| g["id"].as_str() == Some(id.as_str()))
+                })
+                .map(|id| {
+                    json!({"id": id, "title": id, "provider": id.split(':').next().unwrap_or(""),
+                "stale_selection": true})
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let mut games = feed
         .into_iter()
         .flat_map(|f| &f.games)
+        .chain(&stale_games)
         .filter_map(|g| {
             let id = g["id"].as_str().filter(|s| game_id(s))?;
             let title = g["title"].as_str()?;
@@ -788,7 +822,9 @@ fn game_panel(
             key.contains(&query).then_some((key, id, title, g))
         })
         .collect::<Vec<_>>();
-    games.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    games.sort_by(|a, b| {
+        (!selected.contains(a.1), &a.0, a.1).cmp(&(!selected.contains(b.1), &b.0, b.1))
+    });
     let pages = games.len().div_ceil(10).max(1);
     let page = requested_page.min(pages - 1);
     if !search.is_empty() {
@@ -802,8 +838,8 @@ fn game_panel(
         }
     }
     let mut rows = vec![];
-    if feed.is_some() {
-        for (key, name) in MODES {
+    for (key, name) in MODES {
+        if key == "off" || feed.is_some() {
             rows.push(vec![button(
                 format!("{}{name}", if key == mode { "✓ " } else { "" }),
                 format!("um|c={key}|p={page}"),
@@ -811,13 +847,14 @@ fn game_panel(
         }
     }
     for (_, id, title, game) in games.iter().skip(10 * page).take(10) {
-        let on = selected.contains(id);
+        let on = selected.contains(*id);
         let provider = game["provider"].as_str().unwrap_or("steam");
         let mut suffix = format!(" · {}", label(panel_provider_name(provider), 18));
         if matches!(provider, "wargaming" | "lesta" | "nte") {
             suffix.push_str(" · экспериментально");
         }
         match game["coverage"].as_str() {
+            _ if game["stale_selection"] == true => suffix.push_str(" · нет в каталоге"),
             Some("resources_only") => {
                 suffix.push_str(" · только ресурсы");
                 lines.push(format!(
@@ -1361,6 +1398,55 @@ mod tests {
                 "title": "Hub & Co", "version": "3", "related_games": ["public:alpha", "public:beta"]
             }),
         ]
+    }
+
+    #[test]
+    fn newly_added_games_do_not_accept_earlier_observations() -> Result<()> {
+        use drova_telegram_rust::store::Store;
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(
+            &dir.path().join("store.sqlite3"),
+            &fernet::Fernet::generate_key(),
+        )?;
+        db.connect(5, "owner", "fixture")?;
+        db.set_game_mode(5, "selected", 10.0)?;
+        db.edit_game_selection(
+            5,
+            &["public:alpha".into()].into_iter().collect(),
+            true,
+            12.0,
+            &[],
+        )?;
+        db.edit_game_selection(
+            5,
+            &["public:beta".into()].into_iter().collect(),
+            true,
+            30.0,
+            &[],
+        )?;
+        let mut game = json!({"stream_id":"fixture","seq":1,"id":"public:beta",
+            "kind":"game","provider":"public","title":"Fixture","version":"2",
+            "observed_at":"1970-01-01T00:00:20Z"});
+        let mut launcher = json!({"stream_id":"fixture","seq":2,"id":"public:hub",
+            "kind":"launcher","provider":"public","title":"Fixture","version":"2",
+            "related_games":["public:alpha","public:beta"],"observed_at":"1970-01-01T00:00:20Z"});
+        let sub = db.notice(5, "games")?.unwrap();
+        assert!(App::game_event(&game, &sub).is_none());
+        assert!(App::game_event(&launcher, &sub).is_some());
+        db.edit_game_selection(
+            5,
+            &["public:alpha".into()].into_iter().collect(),
+            false,
+            31.0,
+            &[],
+        )?;
+        let sub = db.notice(5, "games")?.unwrap();
+        assert!(App::game_event(&launcher, &sub).is_none());
+        game["observed_at"] = json!("1970-01-01T00:00:31Z");
+        launcher["observed_at"] = game["observed_at"].clone();
+        assert!(App::game_event(&game, &sub).is_some());
+        assert!(App::game_event(&launcher, &sub).is_some());
+        Ok(())
     }
 
     #[test]

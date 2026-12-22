@@ -99,8 +99,11 @@ def main():
             assert labels(filtered).count("＋ Demo 13 · Steam") == 1
             filtered = click(server, filtered, "＋ Demo 13 · Steam")
             assert "Выбрано игр: 1" in filtered["text"] and "Страница 2/2" in filtered["text"]
+            assert "Режим: Выключено" in filtered["text"]
+            filtered = click(server, filtered, "← Страница")
             assert "✓ Demo 13 · Steam" in labels(filtered)
             filtered = click(server, filtered, "✓ Demo 13 · Steam")
+            filtered = click(server, filtered, "Страница →")
             assert "Выбрано игр: 0" in filtered["text"] and "Страница 2/2" in filtered["text"]
 
             filtered = click(server, filtered, "Все поддерживаемые игры")
