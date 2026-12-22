@@ -38,6 +38,8 @@ pub struct Station {
     pub allow_desktop: Option<bool>,
     pub disable_updates: Option<bool>,
     pub city_name: Option<String>,
+    #[serde(default)]
+    pub groups_list: Vec<String>,
 }
 #[derive(Deserialize)]
 pub struct Account {
