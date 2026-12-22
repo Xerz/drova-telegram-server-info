@@ -100,6 +100,11 @@ enum Screen {
     },
     Picker(usize),
     Read(&'static str, String),
+    GameUpdates {
+        search: String,
+        page: usize,
+        rendered: Option<(String, Vec<Vec<view::Button>>)>,
+    },
     Management(String),
     Wizard {
         text: String,
@@ -395,7 +400,11 @@ impl App {
             "stations" | "stationsInfo" => screens.push(read("stations", args)),
             "disabled" => screens.push(read("disabled", args)),
             "help" => screens.push(read("help", args)),
-            "game_updates" => screens.push(read("game_updates", args)),
+            "game_updates" => screens.push(Screen::GameUpdates {
+                search: args.chars().take(100).collect(),
+                page: 0,
+                rendered: None,
+            }),
             "feedback_notifications" => screens.push(read("feedback_notifications", args)),
             "game_mode" | "game_add" | "game_remove" => {
                 screens.push(self.preview_screen(chat, cmd, args).await?);
@@ -509,7 +518,11 @@ impl App {
             if data == "fcb" {
                 return self.open_channel_navigation(chat, msg, frame).await;
             }
-            let reply = self.handle_callback(chat, data, true).await;
+            let game_search = match frame.screens.last() {
+                Some(Screen::GameUpdates { search, .. }) => Some(search.as_str()),
+                _ => None,
+            };
+            let reply = self.handle_callback(chat, data, true, game_search).await;
             let Out::Text(view) = (match reply {
                 Ok(value) => value,
                 Err(err) if needs_token(&err) => Out::Text(UNAUTHORIZED.into()),
@@ -520,6 +533,17 @@ impl App {
                 return Ok(());
             };
             let mut screens = frame.screens;
+            if let Some(Screen::GameUpdates { page, rendered, .. }) = screens.last_mut() {
+                *page = data
+                    .split('|')
+                    .find_map(|part| part.strip_prefix("p="))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(*page);
+                *rendered = Some((view.text, view.rows));
+                return self
+                    .render_navigation(chat, Some(msg), frame.owner, screens, None)
+                    .await;
+            }
             if matches!(screens.last(), Some(Screen::Wizard { .. }))
                 && !self.channel_drafts.contains_key(&chat)
             {
@@ -777,6 +801,21 @@ impl App {
         screen: &mut Screen,
         profile: &Profile,
     ) -> Result<(View, Layout)> {
+        if let Screen::GameUpdates {
+            search,
+            page,
+            rendered,
+        } = screen
+        {
+            let view = if let Some((text, rows)) = rendered.take() {
+                View { text, rows }
+            } else {
+                self.game_notice_command(chat, "game_updates", "", search, *page)
+                    .await?
+            };
+            let layout = Self::legacy_layout(&view.rows, &profile.station);
+            return Ok((view, layout));
+        }
         if let Screen::Read(cmd, args) = screen {
             let Out::Text(view) = self.handle(chat, cmd, args, 0).await? else {
                 return Ok((View::default(), vec![]));
@@ -795,6 +834,14 @@ impl App {
                     vec![(
                         "Промокоды".into(),
                         Action::Open(Screen::Read("promocodes", String::new())),
+                    )],
+                    vec![(
+                        "Обновления игр".into(),
+                        Action::Open(Screen::GameUpdates {
+                            search: String::new(),
+                            page: 0,
+                            rendered: None,
+                        }),
                     )],
                 ];
             }
@@ -851,7 +898,11 @@ impl App {
                         )],
                         vec![(
                             "Обновления игр".into(),
-                            Action::Open(Screen::Read("game_updates", String::new())),
+                            Action::Open(Screen::GameUpdates {
+                                search: String::new(),
+                                page: 0,
+                                rendered: None,
+                            }),
                         )],
                         vec![(
                             "Уведомления об отзывах".into(),
@@ -976,7 +1027,10 @@ impl App {
                     let layout = Self::legacy_layout(&view.rows, &Some(id.clone()));
                     Ok((view, layout))
                 }
-                Screen::Read(..) | Screen::Cached { .. } | Screen::Wizard { .. } => unreachable!(),
+                Screen::Read(..)
+                | Screen::GameUpdates { .. }
+                | Screen::Cached { .. }
+                | Screen::Wizard { .. } => unreachable!(),
             }
         }
         .await
