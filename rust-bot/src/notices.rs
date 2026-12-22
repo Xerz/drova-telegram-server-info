@@ -858,6 +858,116 @@ fn split_review(prefix: &str, comment: &str, suffix: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn game_notice(mode: &str) -> Notice {
+        Notice {
+            chat: 5,
+            kind: "games".into(),
+            target: 5,
+            mode: mode.into(),
+            cursor: None,
+            initialized: true,
+            revision: None,
+            suspended: false,
+            game_policy: None,
+        }
+    }
+
+    fn public_events() -> [Value; 2] {
+        let stream = "00000000-0000-0000-0000-000000000001";
+        [
+            json!({
+                "stream_id": stream, "seq": 1, "observed_at": "1970-01-01T00:00:20Z",
+                "provider": "public", "id": "public:alpha", "kind": "game",
+                "title": "Alpha", "version": "2", "linked_objects": ["public:hub"]
+            }),
+            json!({
+                "stream_id": stream, "seq": 2, "observed_at": "1970-01-01T00:00:20Z",
+                "provider": "public", "id": "public:hub", "kind": "launcher",
+                "title": "Hub & Co", "version": "3", "related_games": ["public:alpha", "public:beta"]
+            }),
+        ]
+    }
+
+    #[test]
+    fn public_registry_events_respect_modes_and_launcher_links() {
+        let [game, mut launcher] = public_events();
+        for (mode, direct, linked) in [
+            ("off", false, false),
+            ("all", false, false),
+            ("all_supported", true, true),
+            ("selected:public:alpha", true, true),
+            ("selected:public:beta", false, true),
+            ("selected:public:other", false, false),
+            ("selected:steam:42", false, false),
+        ] {
+            let mut sub = game_notice(mode);
+            assert_eq!(App::game_event(&game, &sub).is_some(), direct, "{mode}");
+            assert_eq!(App::game_event(&launcher, &sub).is_some(), linked, "{mode}");
+            sub.suspended = true;
+            assert!(App::game_event(&game, &sub).is_none());
+            assert!(App::game_event(&launcher, &sub).is_none());
+        }
+        launcher["related_games"] = json!([]);
+        assert!(App::game_event(&launcher, &game_notice("all_supported")).is_none());
+    }
+
+    #[test]
+    fn public_registry_launcher_requires_an_active_selection_at_observation() {
+        let [game, launcher] = public_events();
+        let mut sub = game_notice("selected:public:alpha,public:beta");
+        let mut policy = json!({
+            "enabled_since": 10, "selected": {"public:alpha": 20, "public:beta": 21}
+        });
+        sub.game_policy = Some(policy.to_string());
+        assert!(App::game_event(&game, &sub).is_none());
+        assert!(App::game_event(&launcher, &sub).is_none());
+        policy["selected"]["public:beta"] = json!(19);
+        sub.game_policy = Some(policy.to_string());
+        assert!(App::game_event(&game, &sub).is_none());
+        assert!(App::game_event(&launcher, &sub).is_some());
+        policy["enabled_since"] = json!(20);
+        sub.game_policy = Some(policy.to_string());
+        assert!(App::game_event(&launcher, &sub).is_none());
+    }
+
+    #[test]
+    fn public_registry_shared_launcher_is_queued_once_across_restart() -> Result<()> {
+        use drova_telegram_rust::store::Store;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("notices.sqlite3");
+        let key = fernet::Fernet::generate_key();
+        let db = Store::open(&path, &key)?;
+        db.connect(5, "owner", "fixture")?;
+        db.set_notice(5, "games", 5, "selected:public:alpha,public:beta")?;
+        let sub = db.notice(5, "games")?.unwrap();
+        let rows = public_events()
+            .iter()
+            .filter_map(|row| App::game_event(row, &sub))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        let cursor = "00000000-0000-0000-0000-000000000001:2";
+        db.ingest(5, "games", &rows[..1], Some(&rows[0].0), 10)?;
+        assert!(db.outbox(10)?.is_empty());
+        db.ingest(5, "games", &rows, Some(cursor), 20)?;
+        drop(db);
+
+        let db = Store::open(&path, &key)?;
+        assert_eq!(
+            db.notice(5, "games")?.unwrap().cursor.as_deref(),
+            Some(cursor)
+        );
+        db.ingest(5, "games", &rows, Some(cursor), 20)?;
+        let pending = db.outbox(20)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, cursor);
+        assert!(pending[0].text.contains("Hub &amp; Co"));
+        db.sent(&pending[0])?;
+        db.ingest(5, "games", &rows, Some(cursor), 20)?;
+        assert!(db.outbox(20)?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn feedback_counts_only_overlap_separately_and_preserves_every_comment_character() {
         let now = DateTime::parse_from_rfc3339("2026-12-04T20:30:00Z")

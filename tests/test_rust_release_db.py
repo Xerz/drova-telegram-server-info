@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BOT = ROOT / "rust-bot/target/debug/drova-telegram-rust"
 WATCHER = ROOT / "rust-watcher/target/debug/steam-watcher-rust"
 PROVIDERS = "steam,hoyo,wuwa,endfield,battlenet,bsg,epic,wargaming,lesta,nte"
+WITH_PUBLIC = PROVIDERS + ",public"
 SECRET = "DO_NOT_COPY_THIS_TEST_VALUE"
 DIGEST_ID = "12345678-9abc-4def-8abc-123456789abc"
 
@@ -87,15 +88,203 @@ def pair(tmp_path: Path, template: Path) -> Path:
     return tmp_path
 
 
-def seal(folder: Path) -> None:
-    db.snapshot(folder / "bot", folder / "watcher", folder / "sealed", folder / "pin", PROVIDERS)
+def seal(folder: Path, providers: str = PROVIDERS) -> None:
+    db.snapshot(folder / "bot", folder / "watcher", folder / "sealed", folder / "pin", providers)
 
 
-def prepare(folder: Path) -> Path:
-    seal(folder)
+def prepare(folder: Path, providers: str = PROVIDERS) -> Path:
+    seal(folder, providers)
     out = folder / "prepared"
-    db.prepare(folder / "sealed", folder / "pin", PROVIDERS, out)
+    db.prepare(folder / "sealed", folder / "pin", providers, out)
     return out
+
+
+@pytest.fixture
+def manifest(pair: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    legacy = pair / "registry.json"
+    legacy.write_bytes(db.REGISTRY.read_bytes())
+    monkeypatch.setattr(db, "REGISTRY", legacy)
+    return pair / "public_registry.json"
+
+
+@pytest.fixture
+def public_pair(pair: Path, manifest: Path) -> Path:
+    game = dict(
+        key="fixture",
+        account="Battle.net",
+        kind="game",
+        channel="eu",
+        title="Synthetic game",
+        external_id="TEST_1",
+        product_id=DIGEST_ID,
+        launchers=["battlenet:launcher-eu"],
+        enabled=True,
+    )
+    launcher = dict(
+        key="app",
+        account="Battle.net",
+        kind="launcher",
+        channel="eu",
+        title="Synthetic launcher",
+        external_id="TEST_2",
+        games=["public:fixture", "battlenet:wow-eu"],
+        enabled=True,
+    )
+    manifest.write_text(json.dumps([game, launcher]))
+    feed = pair / "watcher"
+    common = dict(provider="public", title=SECRET, channel="eu", buildid="new")
+    obj = dict(
+        common,
+        id="public:fixture",
+        kind="game",
+        external_id="TEST_1",
+        linked_objects=["battlenet:launcher-eu", "public:app"],
+    )
+    app = dict(
+        common,
+        id="public:app",
+        kind="launcher",
+        external_id="TEST_2",
+        related_games=launcher["games"],
+    )
+    for row in (obj, app):
+        execute(
+            feed, "INSERT INTO update_objects VALUES(?,'public',1,?)", row["id"], json.dumps(row)
+        )
+    execute(feed, "INSERT INTO provider_status VALUES('public','{}')")
+    execute(
+        feed,
+        "UPDATE update_objects SET payload=json_insert(payload,'$.linked_objects[#]','public:app') "
+        "WHERE id='battlenet:wow-eu'",
+    )
+    execute(
+        feed,
+        "UPDATE update_objects SET payload=json_insert(payload,'$.related_games[#]',"
+        "'public:fixture') WHERE id='battlenet:launcher-eu'",
+    )
+    # A previous catalog had just one of this launcher's games.
+    event = dict(
+        app,
+        related_games=["public:fixture"],
+        seq=100,
+        stream_id=STREAM,
+        previous_buildid="old",
+        branch="eu",
+        observed_at="2026-01-01T00:00:00Z",
+    )
+    execute(feed, "INSERT INTO update_journal VALUES(100,?)", json.dumps(event))
+    return pair
+
+
+@pytest.mark.parametrize("data", [None, "{}", '[{"key":"incomplete"}]'])
+def test_public_registry_is_required_even_without_provider(
+    pair: Path, manifest: Path, data: str | None
+) -> None:
+    if data is not None:
+        manifest.write_text(data)
+    with pytest.raises(db.Blocked, match="registry"):
+        seal(pair)
+
+
+def test_empty_public_registry_is_a_valid_provider(pair: Path, manifest: Path) -> None:
+    manifest.write_text("[]")
+    seal(pair, WITH_PUBLIC)
+
+
+def test_public_registry_scrub_preserves_identity_and_historical_links(public_pair: Path) -> None:
+    out = prepare(public_pair, WITH_PUBLIC)
+    db.compare(out, WITH_PUBLIC)
+    with closing(sqlite3.connect(out / db.WATCHER)) as con:
+        event = json.loads(
+            con.execute("SELECT payload FROM update_journal WHERE seq=100").fetchone()[0]
+        )
+    assert event["title"] == "Fixture" and event["stream_id"] != STREAM
+    assert event["id"] == "public:app" and event["external_id"] == "TEST_2"
+    assert event["branch"] == event["channel"] == "eu"
+    assert event["related_games"] == ["public:fixture"]
+
+
+def test_public_provider_requires_opt_in(public_pair: Path) -> None:
+    with pytest.raises(db.Blocked, match="provider"):
+        seal(public_pair)
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+@pytest.mark.parametrize("keep", ["public:fixture", "battlenet:wow-eu", ""])
+def test_unapproved_public_id_in_inactive_row_legacy_link_or_history(
+    public_pair: Path, manifest: Path, disabled: bool, keep: str
+) -> None:
+    records = [dict(row, enabled=False) for row in json.loads(manifest.read_text())]
+    manifest.write_text(json.dumps(records if disabled else []))
+    feed = public_pair / "watcher"
+    execute(feed, "DELETE FROM update_objects WHERE id<>?", keep)
+    if keep == "public:fixture":
+        execute(
+            feed,
+            "UPDATE update_objects SET active=0,payload=json_remove(payload,'$.linked_objects')",
+        )
+    with pytest.raises(db.Blocked, match="provider" if keep else "journal"):
+        seal(public_pair, WITH_PUBLIC)
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "value"),
+    [
+        ("public:fixture", "channel", "global"),
+        ("public:fixture", "coverage", "partial"),
+        ("public:fixture", "platform", "linux"),
+        ("public:fixture", "appid", 730),
+        ("public:fixture", "news_url", "https://example.invalid/"),
+        ("public:fixture", "external_id", "TEST_2"),
+        ("public:fixture", "kind", "launcher"),
+        ("public:fixture", "related_games", ["battlenet:wow-eu"]),
+        ("public:fixture", "linked_objects", ["wargaming:launcher-eu"]),
+        ("public:app", "related_games", []),
+        ("public:app", "related_games", ["battlenet:d3-eu"]),
+        ("public:app", "related_games", ["public:fixture", "public:fixture"]),
+        ("public:app", "linked_objects", ["public:fixture"]),
+        ("battlenet:d3-eu", "linked_objects", ["public:app"]),
+        ("battlenet:launcher-eu", "related_games", ["public:unknown"]),
+        ("steam:730", "linked_objects", ["public:app"]),
+    ],
+)
+def test_public_object_identity_and_both_directions_of_links(
+    public_pair: Path, name: str, field: str, value: object
+) -> None:
+    execute(
+        public_pair / "watcher",
+        "UPDATE update_objects SET payload=json_set(payload,?,json(?)) WHERE id=?",
+        "$." + field,
+        json.dumps(value),
+        name,
+    )
+    with pytest.raises(db.Blocked, match="provider"):
+        seal(public_pair, WITH_PUBLIC)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("id", "public:unknown"),
+        ("channel", "global"),
+        ("branch", "global"),
+        ("external_id", "TEST_1"),
+        ("related_games", ["battlenet:d3-eu"]),
+    ],
+)
+def test_public_history_is_checked_without_current_rows(
+    public_pair: Path, field: str, value: object
+) -> None:
+    feed = public_pair / "watcher"
+    execute(feed, "DELETE FROM update_objects")
+    execute(
+        feed,
+        "UPDATE update_journal SET payload=json_set(payload,?,json(?)) WHERE seq=100",
+        "$." + field,
+        json.dumps(value),
+    )
+    with pytest.raises(db.Blocked, match="journal"):
+        seal(public_pair, WITH_PUBLIC)
 
 
 @pytest.mark.parametrize("body", [SECRET, None])
@@ -306,7 +495,7 @@ def test_compare_rejects_queue_and_state_changes(pair: Path, sql: str) -> None:
 
 def cli(cwd: Path, *args: str | Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, db.__file__, *args],
+        [sys.executable, "-I", db.__file__, *args],
         cwd=cwd,
         capture_output=True,
         text=True,

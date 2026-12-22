@@ -1,17 +1,13 @@
 //! Public release metadata only. Never fetch the advertised game or launcher files.
 mod bsg;
+mod endfield;
 mod fields;
+mod wuwa;
 
 use self::fields::{checked_text, checksum, text, version_hash};
 use crate::metadata::{Metadata, Observation, Result};
 use crate::store::Object;
-use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::fmt::Write;
-use url::Url;
 
-const WUWA_BASE: &str = "https://prod-alicdn-gamestarter.kurogame.com/launcher";
-const WUWA_KEY: &str = "50004_obOHXFrFanqsaIEOmuKroCcbZkQRBC7c";
 const INVALID: &str = "invalid_metadata";
 
 async fn hoyo(client: &mut Metadata, game: &str) -> Result<Observation> {
@@ -49,107 +45,6 @@ async fn hoyo(client: &mut Metadata, game: &str) -> Result<Observation> {
         fingerprint: text(&build["data"]["build_id"])?.into(),
         version: text(&build["data"]["tag"])?.into(),
     })
-}
-
-fn resource_observation(data: &Value) -> Result<Observation> {
-    let version = text(&data["res_version"])?;
-    let mut resources = data["resources"]
-        .as_array()
-        .ok_or(INVALID)?
-        .iter()
-        .map(|r| Ok((text(&r["name"])?, text(&r["version"])?)))
-        .collect::<Result<Vec<_>>>()?;
-    resources.sort_unstable();
-    // Match Python json.dumps([version, sorted(pairs)]) byte for byte, including
-    // default spaces and UTF-16 escapes. Differences here would cause a false update.
-    let quote = |s: &str| {
-        let mut out = String::from("\"");
-        for unit in s.encode_utf16() {
-            match unit {
-                34 => out.push_str("\\\""),
-                92 => out.push_str("\\\\"),
-                32..=126 => out.push(unit as u8 as char),
-                _ => write!(out, "\\u{unit:04x}").unwrap(),
-            }
-        }
-        out.push('"');
-        out
-    };
-    let pairs = resources
-        .into_iter()
-        .map(|(name, v)| format!("[{}, {}]", quote(name), quote(v)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let serialized = format!("[{}, [{pairs}]]", quote(version));
-    Ok(Observation {
-        fingerprint: format!("{:x}", Sha256::digest(serialized)),
-        version: version.into(),
-    })
-}
-
-async fn endfield(client: &mut Metadata, kind: &str) -> Result<Observation> {
-    const APP: &str = "YDUTE5gscDZ229CW";
-    const LAUNCHER: &str = "TiaytKBUIEdoEwRT";
-    if kind == "launcher" {
-        let data = client
-            .json(
-                "https://launcher.gryphline.com/api/launcher/get_latest",
-                &[
-                    ("appcode", LAUNCHER),
-                    ("channel", "6"),
-                    ("sub_channel", "6"),
-                    ("target_app", "Official"),
-                ],
-            )
-            .await?;
-        return version_hash(&data["version"], &data["md5"]);
-    }
-    let data = client
-        .json(
-            "https://launcher.gryphline.com/api/game/get_latest",
-            &[
-                ("appcode", APP),
-                ("launcher_appcode", LAUNCHER),
-                ("channel", "6"),
-                ("sub_channel", "6"),
-                ("launcher_sub_channel", "6"),
-                ("disk_type", "0"),
-                ("patch_encrypt", "false"),
-            ],
-        )
-        .await?;
-    if kind == "game" {
-        return version_hash(&data["version"], &data["pkg"]["game_files_md5"]);
-    }
-    let version = text(&data["version"])?;
-    let file =
-        Url::parse(data["pkg"]["file_path"].as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
-    let prefix = format!("{version}_");
-    let mut segments = file
-        .path()
-        .split('/')
-        .filter_map(|s| s.strip_prefix(&prefix));
-    let nonce = segments
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or("resource_path_invalid")?;
-    if segments.next().is_some() {
-        return Err("resource_path_invalid");
-    }
-    let game_version = version.split('.').take(2).collect::<Vec<_>>().join(".");
-    let resources = client
-        .json(
-            "https://launcher.gryphline.com/api/game/get_latest_resources",
-            &[
-                ("appcode", APP),
-                ("game_version", &game_version),
-                ("version", version),
-                ("rand_str", nonce),
-                ("platform", "Windows"),
-            ],
-        )
-        .await?;
-    resource_observation(&resources)
 }
 
 fn battle_versions(raw: &[u8]) -> Result<Observation> {
@@ -211,21 +106,11 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
     let external = obj.external_id.as_str();
     match (obj.provider.as_str(), kind, external) {
         ("hoyo", "game", id) => hoyo(client, id).await,
-        ("wuwa", "game", "game") => {
-            let url = format!("{WUWA_BASE}/game/G153/{WUWA_KEY}/index.json");
-            let data = client.json(&url, &[]).await?;
-            let config = &data["default"]["config"];
-            version_hash(&config["version"], &config["indexFileMd5"])
-        }
-        ("wuwa", "launcher", "launcher") => {
-            let url = format!("{WUWA_BASE}/launcher/{WUWA_KEY}/G153/index.json");
-            let data = client.json(&url, &[]).await?;
-            let resource = &data["default"]["resource"];
-            version_hash(&resource["version"], &resource["md5"])
-        }
+        ("wuwa", "game", "game") => wuwa::Target::Game.observe(client).await,
+        ("wuwa", "launcher", "launcher") => wuwa::Target::Launcher.observe(client).await,
         ("endfield", "launcher", "Official")
         | ("endfield", "game", "game")
-        | ("endfield", "resources", "resources") => endfield(client, kind).await,
+        | ("endfield", "resources", "resources") => endfield::observe(client, kind).await,
         ("battlenet", "game", "wow" | "d3" | "osi" | "fenris" | "s2" | "pro" | "hsb")
         | ("battlenet", "launcher", "bna")
             if obj.channel == "eu" =>

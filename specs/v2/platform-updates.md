@@ -5,7 +5,7 @@ cursor guarantees remain unchanged.
 
 ## Coverage
 
-UPDATE_PROVIDERS defaults to steam; allowed entries: steam,hoyo,wuwa,endfield,battlenet,bsg,epic,wargaming,lesta,nte.
+UPDATE_PROVIDERS defaults to steam; allowed entries: steam,hoyo,wuwa,endfield,battlenet,bsg,epic,wargaming,lesta,nte,public.
 One existing watcher container/database runs independent non-overlapping provider loops
 (300 seconds, bounded backoff to 1800 seconds), and an independent hourly public catalog
 refresh. HTTP metadata requests have a 20-second deadline, 2 MiB decoded response limit,
@@ -152,6 +152,33 @@ channel. Reject unsupported targets before any request. Use the same decoder
 for the watcher and the opt-in probe. Keep endpoint selection in code, preserve
 existing fingerprints, and use the bounded metadata transport.
 
-Adding a decoder or a probe does not enroll a new product. New object IDs,
-coverage changes, providers and authentication follow separate admission and
-rollback checks. See the [implementation guide](../../docs/update-sources/registration.md).
+Adding a decoder or a probe does not enroll a new product. Public games and launchers follow the two-stage admission below.
+Other changes to coverage, provider configuration or authentication require
+operator approval. See the [implementation guide](../../docs/update-sources/registration.md).
+
+## Autonomous public Windows games and launchers
+
+The operator may opt into the additional provider `public`. It covers anonymous
+sources on existing and new platforms. Steam and Epic authentication remain
+separate. The stable object ID is `public:<key>`. Windows, full coverage and
+an empty news URL are implicit. Records in `rust-watcher/src/public_registry.json`
+are append-only. Every game needs a unique exact Drova product UUID and
+requiredAccount. An ambiguous product cannot activate a target. A launcher
+names eligible games explicitly within one account and channel. A new game
+may name existing launchers. Never infer these links from the account alone.
+
+1. Stage disabled identities, real adapter code, a public report and synthetic
+   loopback request/response cases. Test both initial and changed fingerprints,
+   malformed input, idempotent repeats, rollback and restart. The staged image
+   must be able to read an active row after rollback without polling it.
+2. Once that exact release is accepted, a separate PR can enable the entries.
+   No code change in this step. Both PRs must pass all checks, including the
+   independent host comparison of base and head. Keep admitted identities
+   available for historical events. Changes to old IDs, deletion, migration
+   and authenticated endpoints stay outside this path.
+
+Enablement never changes existing subscriptions. The first successful poll
+sets a silent baseline. A subsequent change produces one event shared by the
+currently linked games. Deliver according to the existing selection, activation
+time and all_supported policy. Steam-only, off and suspended subscriptions
+remain unaffected.
