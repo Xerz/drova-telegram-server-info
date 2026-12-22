@@ -23,11 +23,24 @@ The Python source below is retained for compatibility and historical imports.
    Never use squash, rebase or a manual merge. Verify that Auto-merge is enabled
    with method `merge`. After each push, repeat this step for the new head SHA
    if GitHub disabled Auto-merge. The release gate waits for Auto-merge.
-4. Only the independent GitHub App may report `drova/release-gate`. Wait for
-   it to pass and for GitHub to merge the PR. If Auto-merge is unavailable or a
-   check is blocked, report the PR URL and the blocker. Sensitive changes require
-   the owner's Mac signature. Never operate the controller, use SSH or Docker on
-   the VPS, or request production secrets. An unavailable check blocks delivery.
+4. Only the independent GitHub App may report `drova/release-gate`. Sensitive
+   changes require the owner's Mac signature. On each check, read the latest
+   status for this context on the current PR head SHA. Use the commit statuses
+   API if the checks summary omits the description. Verify the author is
+   `drova-release-gate-xerz[bot]`. Ignore older entries, even on the same SHA.
+   - If `pending` says `Waiting for owner signature`, **immediately tell the
+     owner in this chat** “Нужна твоя подпись на Mac для PR №…”. Include the
+     PR URL and full head SHA. **Stop polling and end the turn.** Leave
+     Auto-merge enabled. The server resumes automatically after signing.
+   - While awaiting the first status or when `pending` says
+     `Release verification in progress`, continue monitoring. Once the gate
+     passes, wait for GitHub to merge the PR.
+   - If you cannot read the description, Auto-merge is unavailable, or a check
+     is blocked, report the PR URL and the blocker. Never infer a signature
+     request from `pending` alone. An unavailable check blocks delivery.
+
+   Never operate the controller, use SSH or Docker on the VPS, or request
+   production secrets.
 5. Report the PR URL, check URLs, commit, image IDs, final server status and any
    rollback or unresolved work. Distinguish built, tested, merged and installed.
    If server readiness cannot be verified, report the deployment as unconfirmed.
