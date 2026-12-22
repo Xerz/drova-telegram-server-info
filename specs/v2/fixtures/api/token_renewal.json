@@ -2,7 +2,21 @@
   "owner": "fixture-owner",
   "other_owner": "different-owner",
   "initial": "fixture-old",
-  "success": {"proxyToken": "fixture-fresh"},
+  "success": {
+    "verificationStatus": "success",
+    "proxyToken": "fixture-fresh",
+    "client_id": "fixture-client",
+    "client_roles": [],
+    "server_id": null,
+    "session_id": null
+  },
+  "legacy": {"proxyToken": "fixture-fresh"},
+  "rejected": {"verificationStatus": "failed", "message": "fixture-private-rejection"},
+  "conflict": {"verificationStatus": "failed", "proxyToken": "fixture-fresh"},
+  "missing": {"message": "fixture-private-rejection"},
+  "unknown": {"verificationStatus": "unknown", "proxyToken": "fixture-fresh"},
+  "null_status": {"verificationStatus": null, "proxyToken": "fixture-fresh"},
+  "missing_on_success": {"verificationStatus": "success"},
   "invalid": {"proxyToken": ""},
   "malformed": {"proxyToken": "bad\nheader"},
   "station": "fixture-station"

@@ -75,16 +75,23 @@ impl std::fmt::Display for Rejected {
 impl std::error::Error for Rejected {}
 
 #[derive(Debug)]
-struct RenewalUnconfirmed;
-
-impl std::fmt::Display for RenewalUnconfirmed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Drova renewal unconfirmed")
-    }
+enum RenewalFailure {
+    Unconfirmed,
+    Denied,
 }
 
+impl std::fmt::Display for RenewalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unconfirmed => "Drova renewal unconfirmed",
+            Self::Denied => "Drova renewal denied",
+        })
+    }
+}
+impl std::error::Error for RenewalFailure {}
+
 pub fn needs_token(error: &anyhow::Error) -> bool {
-    error.is::<RenewalUnconfirmed>()
+    error.is::<RenewalFailure>()
         || error
             .downcast_ref::<Rejected>()
             .is_some_and(|e| matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
@@ -174,7 +181,7 @@ impl<'a> Drova<'a> {
                 false,
             )
             .await;
-        let response = response.context(RenewalUnconfirmed)?;
+        let response = response.context(RenewalFailure::Unconfirmed)?;
         match response.status() {
             StatusCode::TOO_MANY_REQUESTS => {
                 // A definite rate limit permits a later, independent attempt.
@@ -192,11 +199,26 @@ impl<'a> Drova<'a> {
             }
             _ => {}
         }
-        let body = Self::decode(response).await.context(RenewalUnconfirmed)?;
+        let body = Self::decode(response)
+            .await
+            .context(RenewalFailure::Unconfirmed)?;
+        // Drova also returns HTTP 200 on a rejected renewal. Never use the
+        // free-form message or let a conflicting token override the verdict.
+        match body.get("verificationStatus") {
+            None => {} // Legacy token-only response.
+            Some(status) if status == "success" => {}
+            Some(status) if status == "failed" => {
+                if let Some(binding) = &mut self.credential {
+                    binding.revoke()?;
+                }
+                return Err(RenewalFailure::Denied.into());
+            }
+            Some(_) => return Err(RenewalFailure::Unconfirmed.into()),
+        }
         let next = body["proxyToken"]
             .as_str()
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
-            .context(RenewalUnconfirmed)?;
+            .context(RenewalFailure::Unconfirmed)?;
         if let Some(binding) = &mut self.credential {
             binding.replace(next)?;
         }

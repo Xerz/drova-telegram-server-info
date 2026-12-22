@@ -39,7 +39,7 @@ week and month. Redacted income values are ignored.
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | `GET` | `/accounting/myaccount` | Yes | Validates token and returns account. |
-| `POST` | `/token-verifier/renewProxyToken` | No | Body `{"proxy_token": token}`; returns `proxyToken`. |
+| `POST` | `/token-verifier/renewProxyToken` | No | Body `{"proxy_token": token}`. Check the JSON result even on HTTP 200. |
 | `GET` | `/product-manager/product/listfull2` | No | Full public product catalog. |
 | `GET` | `/server-manager/servers` | Yes | Query `user_id`. |
 | `GET` | `/session-manager/sessions` | Yes | Query `merchant_id`, `server_id`, `limit` as needed. |
@@ -72,6 +72,14 @@ otherwise valid session pages. See `feedback-notifications.md` for coverage limi
   with or overwrite another credential.
 - A new token supplied via `/token` is provisional until the account is verified.
   A rejected or ambiguous candidate must leave the existing profile intact.
+- Drova can reject renewal with HTTP 200 and `verificationStatus: "failed"`.
+  This is a definitive rejection. Remove the stored secret for that credential,
+  even if a conflicting `proxyToken` is present. Never retry the read in this
+  case. Do not match on or forward the provider's free-form `message`.
+  Success carries `verificationStatus: "success"` and a nonempty string
+  `proxyToken`. Continue accepting a usable token without a status for
+  compatibility. A present but unrecognized status or success without a
+  usable token is ambiguous. Ignore unrelated metadata.
 - A definitive renewal rejection or a second 401 disables this credential.
   A lost, malformed or ambiguous renewal response must also prevent automatic
   reuse, including after a restart. Keep the prior credential encrypted in that
