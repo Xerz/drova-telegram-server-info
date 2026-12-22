@@ -132,6 +132,7 @@ impl Store {
             ("notice_subscriptions", "game_policy", "TEXT"),
             ("notice_events", "exact", "INTEGER NOT NULL DEFAULT 0"),
             ("notice_events", "attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("notice_events", "game_details", "TEXT"),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
@@ -244,6 +245,7 @@ pub struct QueuedNotice {
     pub key: String,
     pub text: String,
     pub exact: bool,
+    pub game_details: Option<String>,
     attempts: u32,
 }
 impl Store {
@@ -301,7 +303,7 @@ impl Store {
                 params![mode, chat, kind],
             )?;
             tx.execute(
-                "UPDATE notice_events SET body=NULL WHERE chat_id=? AND kind=? AND body IS NOT NULL",
+                "UPDATE notice_events SET body=NULL,game_details=NULL WHERE chat_id=? AND kind=? AND body IS NOT NULL",
                 params![chat,kind],
             )?;
             tx.commit()?;
@@ -345,6 +347,21 @@ impl Store {
         due: i64,
         final_page: bool,
     ) -> Result<()> {
+        let items: Vec<_> = items
+            .iter()
+            .map(|(key, body)| (key.clone(), body.clone(), None))
+            .collect();
+        self.ingest_page_with_game_details(chat, kind, &items, cursor, due, final_page)
+    }
+    pub fn ingest_page_with_game_details(
+        &self,
+        chat: i64,
+        kind: &str,
+        items: &[(String, String, Option<String>)],
+        cursor: Option<&str>,
+        due: i64,
+        final_page: bool,
+    ) -> Result<()> {
         let tx = self.connection.unchecked_transaction()?;
         let state:Option<bool>=tx.query_row("SELECT initialized FROM notice_subscriptions WHERE chat_id=? AND kind=? AND mode!='off' AND suspended=0",
             params![chat,kind],|r|r.get(0)).optional()?;
@@ -353,9 +370,16 @@ impl Store {
         };
         {
             let mut statement=tx.prepare(
-                "INSERT OR IGNORE INTO notice_events(chat_id,kind,event_key,body,due) VALUES(?,?,?,?,?)")?;
-            for (key, body) in items {
-                statement.execute(params![chat, kind, key, initialized.then_some(body), due])?;
+                "INSERT OR IGNORE INTO notice_events(chat_id,kind,event_key,body,due,game_details) VALUES(?,?,?,?,?,?)")?;
+            for (key, body, details) in items {
+                statement.execute(params![
+                    chat,
+                    kind,
+                    key,
+                    initialized.then_some(body),
+                    due,
+                    details.as_ref().filter(|_| initialized)
+                ])?;
             }
         }
         tx.execute("UPDATE notice_subscriptions SET initialized=(initialized OR ?),cursor=COALESCE(?,cursor) WHERE chat_id=? AND kind=?",
@@ -420,7 +444,7 @@ impl Store {
     }
     pub fn outbox(&self, now: i64) -> Result<Vec<QueuedNotice>> {
         let mut stmt = self.connection.prepare(
-            "SELECT e.chat_id,e.kind,s.target,e.event_key,e.body,e.exact,e.attempts
+            "SELECT e.chat_id,e.kind,s.target,e.event_key,e.body,e.exact,e.attempts,e.game_details
             FROM notice_events e JOIN notice_subscriptions s USING(chat_id,kind)
             WHERE e.body IS NOT NULL AND s.mode!='off' AND s.suspended=0 AND e.due<=?
             AND NOT EXISTS (
@@ -439,6 +463,7 @@ impl Store {
                     text: r.get(4)?,
                     exact: r.get(5)?,
                     attempts: r.get(6)?,
+                    game_details: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -487,7 +512,7 @@ impl Store {
     }
     pub fn sent(&self, notice: &QueuedNotice) -> Result<()> {
         let changed = self.connection.execute(
-            "UPDATE notice_events SET body=NULL WHERE chat_id=? AND kind=? AND event_key=?",
+            "UPDATE notice_events SET body=NULL,game_details=NULL WHERE chat_id=? AND kind=? AND event_key=?",
             params![notice.chat, notice.kind, notice.key],
         )?;
         if changed != 1 {

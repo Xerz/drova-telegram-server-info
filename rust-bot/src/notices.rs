@@ -3,11 +3,11 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use drova_telegram_rust::{
     drova::{Session, Station},
-    store::Notice,
+    store::{Notice, QueuedNotice},
     view::{self, Catalog, View, button, html},
 };
 use reqwest::{Client, StatusCode, redirect};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 use url::{Host, Url};
@@ -456,7 +456,7 @@ impl App {
                                 .filter_map(|row| Self::game_event(row, sub))
                                 .collect::<Vec<_>>();
                             let due = (now.div_euclid(3600) + 1) * 3600;
-                            self.store.ingest_page(
+                            self.store.ingest_page_with_game_details(
                                 sub.chat,
                                 &sub.kind,
                                 &rows,
@@ -534,19 +534,18 @@ impl App {
             if blocked.contains(&(chat, "games".to_owned())) {
                 continue;
             }
-            for chunk in items.chunks(10) {
+            let timezone = self
+                .store
+                .profile(items[0].chat)?
+                .timezone
+                .as_deref()
+                .and_then(|tz| tz.parse().ok())
+                .unwrap_or_else(view::timezone);
+            for (content, chunk) in game_digest(&items, timezone) {
                 if self.telegram.effects.stop_notices() {
                     return Ok(());
                 }
-                let content = format!(
-                    "Обновления игр:\n{}",
-                    chunk
-                        .iter()
-                        .map(|i| i.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-                if self.telegram.show(chat, None, content.into()).await.is_ok() {
+                if self.telegram.send_html(chat, &content).await.is_ok() {
                     for item in chunk {
                         self.store
                             .sent(item)
@@ -602,7 +601,7 @@ impl App {
             timezone,
         })
     }
-    fn game_event(row: &Value, sub: &Notice) -> Option<(String, String)> {
+    fn game_event(row: &Value, sub: &Notice) -> Option<(String, String, Option<String>)> {
         let id = row["id"].as_str().filter(|s| game_id(s))?;
         let mode = sub.mode.as_str();
         let kind = row["kind"].as_str().unwrap_or("game");
@@ -663,8 +662,215 @@ impl App {
                 .unwrap_or_default(),
             65,
         ));
-        Some((format!("{stream}:{seq}"), format!("• {name}: {build}")))
+        let details = GameDetails::from_event(row, id, provider, kind, seq)
+            .and_then(|x| serde_json::to_string(&x).ok());
+        Some((
+            format!("{stream}:{seq}"),
+            format!("• {name}: {build}"),
+            details,
+        ))
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct GameDetails {
+    id: String,
+    title: String,
+    provider: String,
+    kind: String,
+    version: String,
+    url: Option<String>,
+    observed: i64,
+    seq: u64,
+}
+impl GameDetails {
+    fn from_event(row: &Value, id: &str, provider: &str, kind: &str, seq: u64) -> Option<Self> {
+        let observed = DateTime::parse_from_rfc3339(row["observed_at"].as_str()?)
+            .ok()?
+            .timestamp_millis();
+        let raw_title = row["title"].as_str().unwrap_or(id);
+        let mut title = label(raw_title, 160);
+        if raw_title.chars().count() > 160 {
+            title.push('…');
+        }
+        let url = row["news_url"]
+            .as_str()
+            .filter(|url| url.len() <= 512)
+            .and_then(|url| Url::parse(url).ok())
+            .filter(|url| {
+                matches!(url.scheme(), "https" | "http")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .map(|url| url.to_string());
+        Some(Self {
+            id: id.into(),
+            title,
+            provider: label(provider, 40),
+            kind: label(kind, 16),
+            version: label(
+                row["version"]
+                    .as_str()
+                    .or(row["buildid"].as_str())
+                    .unwrap_or_default(),
+                100,
+            ),
+            url,
+            observed,
+            seq,
+        })
+    }
+
+    fn line(&self, time: chrono::DateTime<chrono_tz::Tz>, count: usize) -> String {
+        let title = html(&self.title);
+        let link = self
+            .url
+            .as_deref()
+            .map(|url| html(url).replace('"', "&quot;"))
+            .filter(|url| url.encode_utf16().count() <= 700);
+        let linked = link.map_or_else(
+            || title.clone(),
+            |url| format!("<a href=\"{url}\">{title}</a>"),
+        );
+        let mut line = format!("• {linked} — {}", time.format("%H:%M"));
+        if self.provider != "steam" {
+            let provider = match self.provider.as_str() {
+                "hoyo" => "HoYoverse",
+                "wuwa" => "WuWa",
+                "endfield" => "Endfield",
+                "battlenet" => "Battle.net",
+                "bsg" => "BSG",
+                "epic" => "Epic Games",
+                "wargaming" => "Wargaming",
+                "lesta" => "Lesta",
+                "nte" => "NTE",
+                "public" => "Публичный источник",
+                other => other,
+            };
+            let kind = match self.kind.as_str() {
+                "resources" => "Ресурсы",
+                "launcher" => "Лаунчер",
+                "game" if matches!(self.provider.as_str(), "wargaming" | "lesta") => "Дистрибутив",
+                _ => "Игра",
+            };
+            let version = if self.version.is_empty() {
+                "версия недоступна"
+            } else {
+                &self.version
+            };
+            line.push_str(&format!(
+                " · {} · {kind} · {}",
+                html(provider),
+                html(version)
+            ));
+        }
+        if matches!(self.provider.as_str(), "wargaming" | "lesta" | "nte") {
+            line.push_str(" · экспериментально");
+        }
+        if count > 1 {
+            line.push_str(&format!(" · обновлений: {count}"));
+        }
+        line
+    }
+}
+
+fn game_digest(items: &[QueuedNotice], tz: chrono_tz::Tz) -> Vec<(String, Vec<&QueuedNotice>)> {
+    use std::collections::BTreeMap;
+    let mut groups = BTreeMap::<String, Vec<(GameDetails, &QueuedNotice)>>::new();
+    let mut legacy = Vec::new();
+    let mut span = None::<(i64, i64)>;
+    let mut steam_only = true;
+    for item in items {
+        let event = item
+            .game_details
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<GameDetails>(json).ok())
+            .filter(|e| DateTime::<Utc>::from_timestamp_millis(e.observed).is_some());
+        if let Some(event) = event {
+            let at = event.observed;
+            span = Some(span.map_or((at, at), |(lo, hi)| (at.min(lo), at.max(hi))));
+            steam_only &= event.provider == "steam";
+            groups
+                .entry(event.id.clone())
+                .or_default()
+                .push((event, item));
+        } else {
+            legacy.push(item);
+        }
+    }
+    let mut parts = Vec::new();
+    for chunk in legacy.chunks(10) {
+        parts.push((
+            format!(
+                "Обновления игр:\n{}",
+                chunk
+                    .iter()
+                    .map(|i| i.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            chunk.to_vec(),
+        ));
+    }
+    let Some((start, end)) = span else {
+        return parts;
+    };
+    let local = |ms| {
+        DateTime::<Utc>::from_timestamp_millis(ms)
+            .unwrap()
+            .with_timezone(&tz)
+    };
+    let (start, end) = (local(start), local(end));
+    let end_format = if start.date_naive() == end.date_naive() {
+        "%H:%M"
+    } else {
+        "%Y-%m-%d %H:%M"
+    };
+    let heading = if steam_only {
+        "Обновления игр в Steam"
+    } else {
+        "Обновления игр и лаунчеров"
+    };
+    let header = format!(
+        "<b>{heading}</b>\nОбнаружены: {}–{}\n\n",
+        start.format("%Y-%m-%d %H:%M"),
+        end.format(end_format)
+    );
+    let mut rows: Vec<_> = groups
+        .into_values()
+        .map(|updates| {
+            let latest = &updates
+                .iter()
+                .max_by_key(|(e, _)| (e.observed, e.seq))
+                .unwrap()
+                .0;
+            (
+                latest.title.to_lowercase(),
+                latest.id.clone(),
+                latest.line(local(latest.observed), updates.len()),
+                updates.iter().map(|(_, item)| *item).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let mut message = header.clone();
+    let mut included = Vec::new();
+    for (_, _, line, pending) in rows {
+        if !included.is_empty()
+            && message.encode_utf16().count() + line.encode_utf16().count() + 1 > 3900
+        {
+            parts.push((message.trim_end().to_owned(), std::mem::take(&mut included)));
+            message = header.clone();
+        }
+        message.push_str(&line);
+        message.push('\n');
+        included.extend(pending);
+    }
+    if !included.is_empty() {
+        parts.push((message.trim_end().to_owned(), included));
+    }
+    parts
 }
 
 struct FeedbackSnapshot {
@@ -889,6 +1095,118 @@ mod tests {
     }
 
     #[test]
+    fn game_digest_preserves_legacy_rows_and_groups_updates_after_restart() -> Result<()> {
+        use drova_telegram_rust::store::Store;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("notices.sqlite3");
+        let key = fernet::Fernet::generate_key();
+        let db = Store::open(&path, &key)?;
+        db.connect(5, "owner", "fixture")?;
+        db.set_notice(5, "games", 5, "all_supported")?;
+        db.ingest(5, "games", &[], None, 1)?;
+        db.ingest(
+            5,
+            "games",
+            &[("old:1".into(), "• Legacy: 1".into())],
+            None,
+            1,
+        )?;
+        drop(db);
+        // Model the immediately preceding schema, including an unsent old-format row.
+        let old = rusqlite::Connection::open(&path)?;
+        old.execute_batch("ALTER TABLE notice_events DROP COLUMN game_details")?;
+        drop(old);
+        let db = Store::open(&path, &key)?;
+        let sub = db.notice(5, "games")?.unwrap();
+        let mk = |seq: u64, time: &str, version: &str| {
+            json!({
+                "stream_id":"test", "seq":seq, "observed_at":time, "id":"hoyo:test",
+                "provider":"hoyo", "kind":"game", "title":"Test & Co", "version":version,
+                "news_url":"https://example.invalid/news?a=1&b=2"
+            })
+        };
+        let rows: Vec<_> = [
+            mk(2, "2026-12-15T18:59:00Z", "1.0"),
+            mk(3, "2026-12-15T19:01:00Z", "2.0"),
+        ]
+        .iter()
+        .filter_map(|row| App::game_event(row, &sub))
+        .collect();
+        assert_eq!(rows.len(), 2);
+        db.ingest_page_with_game_details(5, "games", &rows, None, 1, true)?;
+        drop(db);
+        // The old reader still sees its original HTML body after rollback.
+        let old = rusqlite::Connection::open(&path)?;
+        let rollback: String = old.query_row(
+            "SELECT body FROM notice_events WHERE event_key='test:3'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rollback, "• Test &amp; Co: 2.0");
+        drop(old);
+        let db = Store::open(&path, &key)?;
+        let pending = db.outbox(1)?;
+        let parts = game_digest(&pending, chrono_tz::Asia::Yekaterinburg);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0, "Обновления игр:\n• Legacy: 1");
+        assert_eq!(parts[1].1.len(), 2);
+        assert_eq!(
+            parts[1].0,
+            "<b>Обновления игр и лаунчеров</b>\nОбнаружены: 2026-12-15 23:59–2026-12-16 00:01\n\n• <a href=\"https://example.invalid/news?a=1&amp;b=2\">Test &amp; Co</a> — 00:01 · HoYoverse · Игра · 2.0 · обновлений: 2"
+        );
+        for (_, group) in parts {
+            for item in group {
+                db.sent(item)?;
+            }
+        }
+        assert!(db.outbox(1)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn game_digest_paginates_before_the_utf16_limit() -> Result<()> {
+        use drova_telegram_rust::store::Store;
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(
+            &dir.path().join("notices.sqlite3"),
+            &fernet::Fernet::generate_key(),
+        )?;
+        db.connect(5, "owner", "fixture")?;
+        db.set_notice(5, "games", 5, "all_supported")?;
+        db.ingest(5, "games", &[], None, 1)?;
+        let sub = db.notice(5, "games")?.unwrap();
+        let rows: Vec<_> = (1..=25).filter_map(|seq| App::game_event(&json!({
+            "stream_id":"test", "seq":seq, "observed_at":"2026-12-15T00:00:00Z",
+            "id":format!("nte:object{seq}"), "related_games":["nte:example"],
+            "provider":"nte", "kind":if seq == 1 { "launcher" } else { "resources" },
+            "title":format!("{seq}: {}", "😀&".repeat(90)), "version":"1.0", "news_url":"javascript:bad"
+        }), &sub)).collect();
+        db.ingest_page_with_game_details(5, "games", &rows, None, 1, true)?;
+        let pending = db.outbox(1)?;
+        let parts = game_digest(&pending, chrono_tz::UTC);
+        assert!(parts.len() > 1);
+        assert_eq!(parts.iter().map(|(_, rows)| rows.len()).sum::<usize>(), 25);
+        assert!(
+            parts
+                .iter()
+                .all(|(text, _)| text.encode_utf16().count() <= 3900
+                    && text.starts_with("<b>Обновления игр и лаунчеров</b>")
+                    && !text.contains("javascript:"))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|(text, _)| text.contains("NTE · Лаунчер · 1.0 · экспериментально"))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|(text, _)| text.contains("NTE · Ресурсы · 1.0 · экспериментально"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn public_registry_events_respect_modes_and_launcher_links() {
         let [game, mut launcher] = public_events();
         for (mode, direct, linked) in [
@@ -947,9 +1265,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(rows.len(), 2);
         let cursor = "00000000-0000-0000-0000-000000000001:2";
-        db.ingest(5, "games", &rows[..1], Some(&rows[0].0), 10)?;
+        db.ingest_page_with_game_details(5, "games", &rows[..1], Some(&rows[0].0), 10, true)?;
         assert!(db.outbox(10)?.is_empty());
-        db.ingest(5, "games", &rows, Some(cursor), 20)?;
+        db.ingest_page_with_game_details(5, "games", &rows, Some(cursor), 20, true)?;
         drop(db);
 
         let db = Store::open(&path, &key)?;
@@ -957,13 +1275,13 @@ mod tests {
             db.notice(5, "games")?.unwrap().cursor.as_deref(),
             Some(cursor)
         );
-        db.ingest(5, "games", &rows, Some(cursor), 20)?;
+        db.ingest_page_with_game_details(5, "games", &rows, Some(cursor), 20, true)?;
         let pending = db.outbox(20)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].key, cursor);
         assert!(pending[0].text.contains("Hub &amp; Co"));
         db.sent(&pending[0])?;
-        db.ingest(5, "games", &rows, Some(cursor), 20)?;
+        db.ingest_page_with_game_details(5, "games", &rows, Some(cursor), 20, true)?;
         assert!(db.outbox(20)?.is_empty());
         Ok(())
     }
