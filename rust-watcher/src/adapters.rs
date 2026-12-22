@@ -1,10 +1,11 @@
 //! Public release metadata only. Never fetch the advertised game or launcher files.
+mod battlenet;
 mod bsg;
 mod endfield;
 mod fields;
 mod wuwa;
 
-use self::fields::{checked_text, checksum, text, version_hash};
+use self::fields::{text, version_hash};
 use crate::metadata::{Metadata, Observation, Result};
 use crate::store::Object;
 
@@ -47,55 +48,6 @@ async fn hoyo(client: &mut Metadata, game: &str) -> Result<Observation> {
     })
 }
 
-fn battle_versions(raw: &[u8]) -> Result<Observation> {
-    let mut lines = std::str::from_utf8(raw)
-        .map_err(|_| INVALID)?
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'));
-    let keys: Vec<_> = lines
-        .next()
-        .ok_or(INVALID)?
-        .split('|')
-        .map(|key| key.split_once('!').map_or(key, |(name, _)| name))
-        .collect();
-    let column = |name| {
-        let mut positions = keys.iter().enumerate().filter(|(_, key)| **key == name);
-        let (index, _) = positions.next().ok_or(INVALID)?;
-        if positions.next().is_some() {
-            return Err(INVALID);
-        }
-        Ok(index)
-    };
-    let region = column("Region")?;
-    let build_id = column("BuildId")?;
-    let config = column("BuildConfig")?;
-    let version = column("VersionsName")?;
-    let mut result = None;
-    for line in lines {
-        let row: Vec<_> = line.split('|').collect();
-        if row.len() != keys.len() {
-            return Err(INVALID);
-        }
-        if row[region] != "eu" {
-            continue;
-        }
-        let build = row[build_id];
-        if result.is_some()
-            || build.is_empty()
-            || build.len() > 100
-            || !build.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err("region_missing");
-        }
-        result = Some(Observation {
-            fingerprint: format!("{build}:{}", checksum(row[config])?),
-            version: checked_text(row[version])?.into(),
-        });
-    }
-    result.ok_or("region_missing")
-}
-
 pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation> {
     // A public decoder can be shared with a probe before its target is admitted.
     // Only poll exact, directly covered entries from the bundled catalog.
@@ -115,8 +67,7 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
         | ("battlenet", "launcher", "bna")
             if obj.channel == "eu" =>
         {
-            let url = format!("http://us.patch.battle.net:1119/{external}/versions");
-            battle_versions(&client.get(&url, &[]).await?)
+            battlenet::observe(client, external).await
         }
         ("bsg", "launcher", "launcher") => bsg::observe(client).await,
         _ => Err("unsupported_app"),
