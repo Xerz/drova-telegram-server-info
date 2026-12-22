@@ -133,7 +133,10 @@
 - `/promocode <minutes>` issues one prepaid promocode for a positive integer number of minutes.
 - `/promocodes` lists prepaid promocodes that are not activated yet.
 - Promocode values are always rendered as `<code>...</code>` for tap-to-copy.
-- Promocode output includes playtime minutes and expiry date/time when available.
+- Promocode output includes playtime minutes and chat-local expiry date/time when available.
+- The unused list includes every returned valid code, with safe text pagination.
+  Missing/invalid issuance response does not imply no write; report unconfirmed
+  issuance and point to /promocodes before retrying. Never replay a write.
 - Invalid minutes render a user-safe validation error and do not call Drova.
 
 ## Game Management
@@ -212,6 +215,13 @@
 - Account-menu results keep the same account buttons under the result message, without a
   separate back button.
 - `/account`, `/usage` and `/promocodes` remain direct compatibility commands.
+- Account billing shows whole-merchant available/sold/used minutes, balance,
+  opened payouts with gross and payout amounts, and latest minute operations with
+  order status. Use grouped numbers, two-decimal money and chat-local timestamps.
+- Usage shows today/week/month session count and compact duration; rank monthly
+  station totals from each server's nested totalStat and game totals independently.
+  Show ranks, session count, known names or escaped technical ID, and no-data states;
+  an old selected station must not block merchant-wide screens.
 
 ## Legacy Server Controls
 

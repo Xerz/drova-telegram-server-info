@@ -38,6 +38,34 @@ def fixture_sessions():
     return rows
 
 
+def fixture_promo(index):
+    start = int(START.timestamp() * 1000)
+    return {
+        "id": index, "promocode": f"SYNTHETIC<{index}>&", "merchant_id": "test-owner",
+        "created_on": start, "expired_on": start + 24 * 60 * 60 * 1000,
+        "expired": False, "playtime_msecs": 3600000,
+    }
+
+
+def fixture_usage():
+    def stat(count, millis):
+        return {"sessionCount": count, "totalMsecs": millis}
+
+    return {
+        "todayStat": {"totalStat": stat(2, 3600000)},
+        "weekStat": {"totalStat": stat(12, 43200000)},
+        "monthStat": {
+            "totalStat": stat(1234, 540000000),
+            "perServerStats": {
+                "alpha": {"totalStat": stat(12, 7200000)},
+                "unknown-station": {"totalStat": stat(2, 3600000)},
+                "beta": {"totalStat": stat(5, 7200000)},
+            },
+            "perGameStats": {"game": stat(10, 3600000), "unknown-product": stat(1, 60000)},
+        },
+    }
+
+
 class Harness(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -60,6 +88,9 @@ class Harness(http.server.ThreadingHTTPServer):
         self.long_dashboard = False
         self.dashboard_stations = None
         self.mutations = 0
+        self.promo_rows = [fixture_promo(i) for i in range(1, 18)]
+        self.usage_empty = False
+        self.issued_promo = []
 
     def update(self, payload):
         self.update_number += 1
@@ -134,6 +165,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for i in range(45)
             ])
             return
+        if target.path.startswith("/accounting/prepaid/issue_promocodes/"):
+            self.server.mutations += 1
+            self.reply(self.server.issued_promo)
+            return
         if target.path == "/product-manager/product/listfull2":
             self.server.catalog_requests += 1
             if self.server.catalog_unavailable:
@@ -149,11 +184,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/server-manager/serverproduct/list4edit2/alpha": [
                 {"productId": "game", "name": "Game <demo>", "enabled": True},
             ],
-            "/accounting/prepaid/list_unused_promocodes/false": [],
-            "/accounting/prepaid/prepaid_stats4merchant/test-owner": {},
-            "/accounting/tinkoff/prepaid/getOpenedDeals": [],
-            "/accounting/prepaid/list4merchant/test-owner": [],
-            "/accounting/statistics/myserverusageprepared": {},
+            "/accounting/prepaid/list_unused_promocodes/false": self.server.promo_rows,
+            "/accounting/prepaid/prepaid_stats4merchant/test-owner": {
+                "merchant_id": "test-owner", "allowed_to_sell_minutes": 12345,
+                "sold_minutes": 2345, "used_minutes": 120, "balance": 1234.5,
+            },
+            "/accounting/tinkoff/prepaid/getOpenedDeals": [{
+                "created_on": int(START.timestamp() * 1000), "sum": 1000.25, "payout": None,
+            }],
+            "/accounting/prepaid/list4merchant/test-owner": [{
+                "uuid": "synthetic-settlement", "client_id": "do-not-show",
+                "created_on": int(START.timestamp() * 1000), "has_order": True,
+                "playtime_msecs": 120000,
+            }],
+            "/accounting/statistics/myserverusageprepared": (
+                {} if self.server.usage_empty else fixture_usage()
+            ),
             "/server-manager/serverendpoint/list/alpha": [],
             "/server-manager/serverendpoint/list/beta": [],
             "/server-manager/servers/alpha": {"description": "Синтетическое описание"},
@@ -522,6 +568,74 @@ def current_after_restart(server):
     server.catalog_unavailable = False
     recovered = click(server, failed, "Обновить")
     assert title in recovered["text"], recovered["text"]
+    account_menu_parity(server)
+
+
+def account_menu_parity(server):
+    panel = server.command("/account_menu")
+    balance = click(server, panel, "Баланс и выплаты")
+    for expected in (
+        "Доступно к продаже: 12 345 мин", "Продано: 2 345 мин", "Использовано: 120 мин",
+        "Баланс минут: 1 234.50",
+        "2026-05-19 00:01 · сумма 1 000.25 · к выплате скрыто",
+        "2026-05-19 00:01 · 2 мин · заказ",
+    ):
+        assert expected in balance["text"], balance
+    assert "do-not-show" not in balance["text"]
+    panel = click(server, balance, "Назад")
+    usage = click(server, panel, "Статистика использования")
+    for expected in (
+        "Сегодня: 2 сессий · 1 ч 0 мин",
+        "Неделя: 12 сессий · 12 ч 0 мин",
+        "Месяц: 1 234 сессий · 6 д 6 ч",
+        "1. Альфа &amp; &lt;1&gt; · 12 сессий · 2 ч 0 мин",
+        "2. Бета · 5 сессий · 2 ч 0 мин",
+        "3. станция <code>unknown-station</code> · 2 сессий · 1 ч 0 мин",
+        "1. Game &lt;demo&gt; · 10 сессий · 1 ч 0 мин",
+        "2. product <code>unknown-product</code> · 1 сессий · 1 мин",
+    ):
+        assert expected in usage["text"], usage
+    panel = click(server, usage, "Назад")
+    promos = click(server, panel, "Неактивированные промокоды")
+    for i in range(1, 18):
+        expected = f"<code>SYNTHETIC&lt;{i}&gt;&amp;</code> · 60 мин · до 2026-05-20 00:01"
+        assert expected in promos["text"]
+    server.promo_rows = [fixture_promo(i) for i in range(1, 101)]
+    promos = server.command("/promocodes")
+    seen = promos["text"]
+    for _ in range(10):
+        buttons = [b["text"] for row in promos["reply_markup"]["inline_keyboard"] for b in row]
+        if "Текст →" not in buttons:
+            break
+        promos = click(server, promos, "Текст →")
+        seen += promos["text"]
+    for i in range(1, 101):
+        assert f"<code>SYNTHETIC&lt;{i}&gt;&amp;</code>" in seen, i
+    server.promo_rows = []
+    assert server.command("/promocodes")["text"] == "Неактивированных промокодов нет."
+    selected = click(server, server.command("/station"), "Альфа & <1>")
+    assert "Станция выбрана: Альфа" in selected["text"]
+    server.dashboard_stations = [{"uuid": "beta", "name": "Бета", "state": "OFFLINE"}]
+    stale = server.command("/usage")
+    assert "Месяц: 1 234 сессий" in stale["text"], stale
+    assert "станция <code>alpha</code>" in stale["text"], stale
+    server.dashboard_stations = None
+    server.usage_empty = True
+    empty_usage = server.command("/usage")
+    assert empty_usage["text"].count("Нет данных.") == 2
+    server.usage_empty = False
+    # Fake issuance only: a success HTTP envelope without a code must not claim issuance.
+    before = server.mutations
+    pending = server.command("/promocode 60")
+    failed = click(server, pending, "Подтвердить")
+    assert "не подтверждён" in failed["text"] and "/promocodes" in failed["text"], failed
+    assert server.mutations == before + 1
+    server.issued_promo = [fixture_promo(601)]
+    pending = server.command("/promocode 60")
+    issued = click(server, pending, "Подтвердить")
+    assert "Выпущен промокод на 60 мин:" in issued["text"]
+    assert "<code>SYNTHETIC&lt;601&gt;&amp;</code>" in issued["text"]
+    assert server.mutations == before + 2
 
 
 def main():
