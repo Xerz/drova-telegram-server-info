@@ -13,10 +13,12 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 from rehearsal_fixtures import CHANNEL, CHAT, OWNER, PARTS, STREAM, TITLE, TOKEN
 
@@ -28,13 +30,19 @@ BOT_ID = 123
 HOST = "127.0.0.1"
 
 
-def expected_game(seq: int) -> str:
-    return f"Обновления игр:\n• {TITLE}: {100 + seq}"
+def expected_game(observed_at: datetime = datetime(2026, 1, 2, 0, 0, 42, tzinfo=UTC)) -> str:
+    local = observed_at.astimezone(ZoneInfo("Europe/Moscow"))
+    return (
+        "<b>Обновления игр в Steam</b>\n"
+        f"Обнаружены: {local:%Y-%m-%d %H:%M}–{local:%H:%M}\n\n"
+        f'• <a href="https://store.steampowered.com/news/app/730">{TITLE}</a> — {local:%H:%M}'
+    )
 
 
 def bot_env(bot_db: Path, key: str, endpoint: str, watcher_url: str) -> dict[str, str]:
     return {
         "PATH": os.environ["PATH"],
+        "TZ": "UTC",
         "RUST_BOT_REQUIRE_MIGRATED": "1",
         "RUST_BOT_DB": str(bot_db),
         "BOT_SECRET_KEY": key,
@@ -233,7 +241,9 @@ def wait_for(label: str, ready: Callable[[], bool], *children: subprocess.Popen[
     raise AssertionError(f"timeout waiting for {label}")
 
 
-def feed_ready(port: int, start: int, end: int) -> bool:
+def feed_ready(
+    port: int, start: int, end: int, observed: dict[int, datetime] | None = None
+) -> bool:
     with closing(HTTPConnection(HOST, port, timeout=1)) as conn:
         try:
             conn.request(
@@ -248,6 +258,10 @@ def feed_ready(port: int, start: int, end: int) -> bool:
         page = json.load(response)
         assert page["next_cursor"] == f"{STREAM}:{end}" and not page["has_more"]
         assert [event["seq"] for event in page["events"]] == ([end] if start != end else [])
+        for event in page["events"]:
+            assert event["id"] == "steam:730" and event["buildid"] == str(100 + end)
+            if observed is not None:
+                observed[end] = datetime.fromisoformat(event["observed_at"])
         return True
 
 
@@ -302,6 +316,8 @@ def run_delivery(
             ).fetchone()
             return row == (3,)
 
+        observed: dict[int, datetime] = {}
+
         def check_sends() -> None:
             assert [text for chat, text in api.sends if chat == CHANNEL] == [
                 PARTS[1],
@@ -309,8 +325,8 @@ def run_delivery(
                 PARTS[2],
             ]
             assert [text for chat, text in api.sends if chat == CHAT] == [
-                expected_game(42),
-                expected_game(43),
+                expected_game(),
+                expected_game(observed[43]),
             ]
             assert len(api.sends) == 5
             assert not pending() and cursor_at(db, 43)
@@ -328,7 +344,8 @@ def run_delivery(
                 scans = api.scans
                 wait_for("deferred poll", lambda: api.scans >= scans + 2, watch, app)
                 assert [text for chat, text in api.sends if chat == CHANNEL] == [PARTS[1]]
-                assert [text for chat, text in api.sends if chat == CHAT] == [expected_game(42)]
+                personal = [text for chat, text in api.sends if chat == CHAT]
+                assert personal == [expected_game()], personal
                 db.execute("UPDATE notice_events SET due=0 WHERE body=?", (PARTS[1],))
                 wait_for("acknowledged parts and 42", lambda: not pending(), watch, app)
 
@@ -336,7 +353,7 @@ def run_delivery(
                 (folder / "next").write_text("143")
                 (folder / "next").replace(build)
                 wait_for("cursor 43", lambda: release_game(db, 43), watch, app)
-                assert feed_ready(port, 42, 43)
+                assert feed_ready(port, 42, 43, observed)
                 wait_for("acknowledged 43", lambda: not pending(), watch, app)
         check_sends()
         scans = api.scans

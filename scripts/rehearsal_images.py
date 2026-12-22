@@ -270,7 +270,7 @@ def delivery(
         or [c["method"] for c in calls].count("setMyCommands") != 1
         or len(sends) != 3
         or [body for chat, body in sends if chat == CHANNEL] != list(PARTS[1:])
-        or [body for chat, body in sends if chat == CHAT] != [expected_game(42)]
+        or [body for chat, body in sends if chat == CHAT] != [expected_game()]
     ):
         raise AssertionError("unexpected Telegram calls or delivery order")
 

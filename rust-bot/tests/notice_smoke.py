@@ -100,7 +100,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
                     is not None
                 )
             self.send_body({"events":[] if not ready else [{"id":"steam:1","title":"Synthetic game",
-                "stream_id":"synthetic-stream","provider":"steam","seq":42,"buildid":"new"}],
+                "stream_id":"synthetic-stream","provider":"steam","seq":42,"buildid":"new",
+                "observed_at":"2026-12-15T18:14:00Z",
+                "news_url":"https://store.steampowered.com/news/app/1"}],
                 "next_cursor":f"stream:{watcher_polls}","has_more":False})
         elif path in response:
             self.send_body(response[path])
@@ -197,7 +199,7 @@ with tempfile.TemporaryDirectory() as root:
         url = f"http://127.0.0.1:{server.server_port}"
         threading.Thread(target=server.serve_forever,daemon=True).start()
         child=subprocess.Popen([str(pathlib.Path(sys.argv[1]).resolve())],cwd=root,
-            env={**os.environ,"TELEGRAM_BOT_TOKEN":"123:synthetic","BOT_SECRET_KEY":KEY,
+            env={**os.environ,"TZ":"Asia/Yekaterinburg","TELEGRAM_BOT_TOKEN":"123:synthetic","BOT_SECRET_KEY":KEY,
                 "TELEGRAM_API_BASE":url,"DROVA_BASE_URL":url,"RUST_PORT_TEST_NOTICE_SECONDS":"1",
                 "RUST_BOT_REQUIRE_MIGRATED":"0","RUST_BOT_DB":"data/drova-rust.sqlite3",
                 "GAME_UPDATES_ENABLED":"true","STEAM_WATCHER_TOKEN":"fake-watcher","STEAM_WATCHER_URL":url},
@@ -212,7 +214,7 @@ with tempfile.TemporaryDirectory() as root:
                 CHANNEL,
                 CHAT,
             ], events
-            assert not any("Synthetic game: new" in body for _,body in events), events
+            assert not any("Обновления игр в Steam" in body for _, body in events), events
             for target in [CHANNEL,CHAT]:
                 parts = [
                     body
@@ -233,6 +235,21 @@ with tempfile.TemporaryDirectory() as root:
                 db.execute("SELECT mode FROM notice_subscriptions WHERE kind='games'").fetchone()[0]
                 == "selected:steam:1"
             )
+            db.execute("UPDATE notice_events SET due=0 WHERE kind='games'")
+            db.commit()
+            expected_digest = (
+                "<b>Обновления игр в Steam</b>\nОбнаружены: 2026-12-15 23:14–23:14\n\n"
+                '• <a href="https://store.steampowered.com/news/app/1">Synthetic game</a> — 23:14'
+            )
+            until = time.monotonic() + 8
+            while time.monotonic() < until:
+                if any(body == expected_digest for _, body in events):
+                    break
+                time.sleep(.05)
+            assert [(chat, body) for chat, body in events if body == expected_digest] == [
+                (CHAT, expected_digest)
+            ], events
+
             request_membership.set()
             assert membership_processed.wait(5)
             assert db.execute(

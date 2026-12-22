@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime
 from pathlib import Path
 
 STREAM = "01ef0cf5-3ad7-44b0-b43a-f22b1760e158"
@@ -58,7 +59,7 @@ class Catalog(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def pair_with_bot(directory, port):
+def pair_with_bot(directory, port, event):
     """Use the real Rust v2 watcher as the Rust bot's feed, with fake Telegram."""
     deliveries = []
     ready = threading.Event()
@@ -98,6 +99,7 @@ def pair_with_bot(directory, port):
         endpoint = f"http://127.0.0.1:{telegram.server_port}"
         env = {
             "PATH": os.environ.get("PATH", ""),
+            "TZ": "UTC",
             "TELEGRAM_BOT_TOKEN": "123:synthetic-pair",
             "BOT_SECRET_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             "TELEGRAM_API_BASE": endpoint,
@@ -139,19 +141,26 @@ def pair_with_bot(directory, port):
                 try:
                     def queued():
                         return conn.execute(
-                            "SELECT event_key FROM notice_events WHERE kind='games'"
+                            "SELECT event_key,body FROM notice_events WHERE kind='games'"
                         ).fetchall()
 
                     keys = wait_for(queued, child)
-                    assert keys == [(f"{STREAM}:42",)], keys
+                    assert [key for key, _ in keys] == [f"{STREAM}:42"], keys
+                    assert f"<code>{event['buildid']}</code>" in keys[0][1], keys
                     assert conn.execute(
                         "SELECT cursor FROM notice_subscriptions WHERE kind='games'"
                     ).fetchone() == (f"{STREAM}:42",)
                     # Only advance the synthetic test's scheduled delivery time.
                     conn.execute("UPDATE notice_events SET due=0 WHERE event_key=?", [keys[0][0]])
                     conn.commit()
-                    assert wait_for(lambda: deliveries, child)[0][0] == 42
-                    assert "200" in deliveries[0][1]
+                    observed = datetime.fromisoformat(event["observed_at"]).astimezone(UTC)
+                    expected = (
+                        "<b>Обновления игр в Steam</b>\n"
+                        f"Обнаружены: {observed:%Y-%m-%d %H:%M}–{observed:%H:%M}\n\n"
+                        '• <a href="https://store.steampowered.com/news/app/730">B</a>'
+                        f" — {observed:%H:%M}"
+                    )
+                    assert wait_for(lambda: deliveries, child)[0] == (42, expected), deliveries
                     wait_for(
                         lambda: conn.execute(
                             "SELECT COUNT(*) FROM notice_events WHERE body IS NOT NULL"
@@ -237,6 +246,7 @@ def exercise(directory, catalog):
     build_target.write_text("200")
     fake_script.write_text(f"""#!{sys.executable}
 import os, sys, time
+from datetime import UTC, datetime
 from pathlib import Path
 log = Path({str(session_log)!r})
 target = Path({str(build_target)!r})
@@ -367,7 +377,7 @@ for command in sys.stdin:
         assert len(pids) == 1
         assert not process_alive(next(iter(pids)))
         if BOT is not None:
-            pair_with_bot(directory, port)
+            pair_with_bot(directory, port, event)
 
     build_target.write_text("100")
     with run(config) as proc:
