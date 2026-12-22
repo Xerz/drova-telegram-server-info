@@ -1,6 +1,7 @@
 //! Public release metadata only. Never fetch the advertised game or launcher files.
 mod bsg;
 mod fields;
+mod wuwa;
 
 use self::fields::{checked_text, checksum, text, version_hash};
 use crate::metadata::{Metadata, Observation, Result};
@@ -10,8 +11,6 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use url::Url;
 
-const WUWA_BASE: &str = "https://prod-alicdn-gamestarter.kurogame.com/launcher";
-const WUWA_KEY: &str = "50004_obOHXFrFanqsaIEOmuKroCcbZkQRBC7c";
 const INVALID: &str = "invalid_metadata";
 
 async fn hoyo(client: &mut Metadata, game: &str) -> Result<Observation> {
@@ -211,18 +210,8 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
     let external = obj.external_id.as_str();
     match (obj.provider.as_str(), kind, external) {
         ("hoyo", "game", id) => hoyo(client, id).await,
-        ("wuwa", "game", "game") => {
-            let url = format!("{WUWA_BASE}/game/G153/{WUWA_KEY}/index.json");
-            let data = client.json(&url, &[]).await?;
-            let config = &data["default"]["config"];
-            version_hash(&config["version"], &config["indexFileMd5"])
-        }
-        ("wuwa", "launcher", "launcher") => {
-            let url = format!("{WUWA_BASE}/launcher/{WUWA_KEY}/G153/index.json");
-            let data = client.json(&url, &[]).await?;
-            let resource = &data["default"]["resource"];
-            version_hash(&resource["version"], &resource["md5"])
-        }
+        ("wuwa", "game", "game") => wuwa::Target::Game.observe(client).await,
+        ("wuwa", "launcher", "launcher") => wuwa::Target::Launcher.observe(client).await,
         ("endfield", "launcher", "Official")
         | ("endfield", "game", "game")
         | ("endfield", "resources", "resources") => endfield(client, kind).await,
