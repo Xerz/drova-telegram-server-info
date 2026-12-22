@@ -268,6 +268,79 @@ fn current_session_label(
     (icons, label, status == "active")
 }
 
+pub fn station_endpoints(station: &Station, entries: &[Value]) -> String {
+    use std::net::IpAddr;
+    let geo = crate::geoip::GeoIp::configured();
+    let mut external = Vec::new();
+    let mut internal = Vec::new();
+    for row in entries {
+        let address = ["ip", "address", "host", "endpoint"]
+            .into_iter()
+            .find_map(|k| row[k].as_str());
+        let ip = address.and_then(|v| v.parse::<IpAddr>().ok());
+        let is_internal = row["externally_routable"]
+            .as_bool()
+            .map(|r| !r)
+            .unwrap_or_else(|| matches!(ip, Some(IpAddr::V4(v4)) if v4.is_private()));
+        let port = row["base_port"]
+            .as_u64()
+            .filter(|v| *v <= 65535)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "—".into());
+        let mut line = match ip {
+            Some(IpAddr::V6(v6)) => format!("[{v6}]:{port}"),
+            Some(IpAddr::V4(v4)) => format!("{v4}:{port}"),
+            None => format!("IP неизвестен:{port}"),
+        };
+        if let Some(ip) = ip {
+            let (city, provider) = geo.names(ip);
+            let mut labels = [city, provider]
+                .into_iter()
+                .flatten()
+                .map(html)
+                .collect::<Vec<_>>();
+            if let (Some(lat), Some(lon), Some((peer_lat, peer_lon))) =
+                (station.latitude, station.longitude, geo.coordinates(ip))
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
+            {
+                let d_lat = (peer_lat - lat).to_radians();
+                let d_lon = (peer_lon - lon).to_radians();
+                let a = (d_lat / 2.0).sin().powi(2)
+                    + lat.to_radians().cos()
+                        * peer_lat.to_radians().cos()
+                        * (d_lon / 2.0).sin().powi(2);
+                let km = 2.0 * 6371.0 * a.clamp(0.0, 1.0).sqrt().asin();
+                labels.push(format!("{km:.0} км"));
+            }
+            if !labels.is_empty() {
+                line.push_str(&format!(" · {}", labels.join(", ")));
+            }
+        }
+        if is_internal {
+            internal.push(line);
+        } else {
+            external.push(line);
+        }
+    }
+    let mut lines = vec![current_station_label(station)];
+    if let Some(city) = station.city_name.as_ref().filter(|v| !v.is_empty()) {
+        lines.push(html(city));
+    }
+    if external.is_empty() && internal.is_empty() {
+        lines.push("Endpoints не найдены.".into());
+    }
+    if !external.is_empty() {
+        lines.push("Внешние:".into());
+        lines.extend(external);
+    }
+    if !internal.is_empty() {
+        lines.push("Внутренние:".into());
+        lines.extend(internal);
+    }
+    lines.join("\n")
+}
+
 fn long_session(s: &Session, now: i64) -> bool {
     s.finished_on.unwrap_or(now).saturating_sub(s.created_on) > 300_000
 }
@@ -582,6 +655,8 @@ mod session_card_tests {
             allow_desktop: None,
             disable_updates: None,
             city_name: None,
+            latitude: None,
+            longitude: None,
             groups_list: Vec::new(),
         }];
         let items = vec![item; 6];

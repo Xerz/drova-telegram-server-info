@@ -60,6 +60,7 @@ class Harness(http.server.ThreadingHTTPServer):
         self.long_dashboard = False
         self.dashboard_stations = None
         self.mutations = 0
+        self.disabled_demo = False
 
     def update(self, payload):
         self.update_number += 1
@@ -134,6 +135,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for i in range(45)
             ])
             return
+        if (target.path == "/server-manager/serverproduct/list4edit2/alpha"
+                and self.server.disabled_demo):
+            self.reply([
+                {"productId": "game", "name": "Game <demo>", "enabled": False,
+                 "published": False, "available": True},
+                {"productId": "other", "name": "A game", "enabled": True,
+                 "published": True, "available": False},
+            ])
+            return
         if target.path == "/product-manager/product/listfull2":
             self.server.catalog_requests += 1
             if self.server.catalog_unavailable:
@@ -143,18 +153,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/accounting/myaccount": {"uuid": "test-owner"},
             "/server-manager/servers": [
                 {"uuid": "alpha", "name": "Альфа & <1>", "state": "BUSY",
-                 "published": True, "allow_desktop": False},
+                 "published": True, "allow_desktop": False, "city_name": "Тест-город",
+                 "latitude": 0.0, "longitude": 0.0},
                 {"uuid": "beta", "name": "Бета", "state": "UNVERIFIED", "published": False},
             ],
             "/server-manager/serverproduct/list4edit2/alpha": [
                 {"productId": "game", "name": "Game <demo>", "enabled": True},
             ],
+            "/server-manager/serverproduct/list4edit2/beta": [],
             "/accounting/prepaid/list_unused_promocodes/false": [],
             "/accounting/prepaid/prepaid_stats4merchant/test-owner": {},
             "/accounting/tinkoff/prepaid/getOpenedDeals": [],
             "/accounting/prepaid/list4merchant/test-owner": [],
             "/accounting/statistics/myserverusageprepared": {},
-            "/server-manager/serverendpoint/list/alpha": [],
+            "/server-manager/serverendpoint/list/alpha": [
+                {"uuid": "e1", "server_id": "alpha", "ip": "192.0.2.1",
+                 "base_port": 5000, "externally_routable": True},
+                {"uuid": "e2", "server_id": "alpha", "ip": "10.1.2.3",
+                 "base_port": 5001, "externally_routable": None},
+                {"uuid": "e3", "server_id": "alpha", "ip": "198.51.100.30",
+                 "base_port": 5002, "externally_routable": False},
+                {"uuid": "e4", "server_id": "alpha", "ip": "<invalid>",
+                 "base_port": 5003, "externally_routable": True},
+            ],
             "/server-manager/serverendpoint/list/beta": [],
             "/server-manager/servers/alpha": {"description": "Синтетическое описание"},
             "/product-manager/product/listfull2": [{"productId": "game", "title": "Game <demo>"}],
@@ -311,8 +332,52 @@ def exercise(server):
     empty = click(server, clamped, "Обновить")
     assert "Сессии не найдены" in empty["text"] and "стр. 1" in empty["text"]
     assert server.errors.empty()
+    remaining_menu_parity(server)
     direct_entry_cases(server)
     wizard_navigation(server)
+
+
+def remaining_menu_parity(server):
+    stations = server.command("/stations")
+    text = stations["text"]
+    for expected in (
+        "Альфа &amp; &lt;1&gt;\nТест-город\nВнешние:",
+        "192.0.2.1:5000 · Тестоград, Пример &lt;Сеть&gt;, 111 км",
+        "IP неизвестен:5003",
+        "Внутренние:\n10.1.2.3:5001",
+        "198.51.100.30:5002 · Testburg, Test &amp; Network",
+        "Бета · скрыта · UNVERIFIED\nEndpoints не найдены.",
+    ):
+        assert expected in text, text
+    assert "<invalid>" not in text and "192.0.2.1" in text
+    assert server.command("/stationsInfo")["text"] == text
+    assert server.command("/disabled")["text"] == "Проблемных продуктов нет."
+    server.disabled_demo = True
+    assert server.command("/disabled")["text"] == (
+        "Альфа &amp; &lt;1&gt;\nA game: недоступен\n"
+        "Game &lt;demo&gt;: отключен, не опубликован"
+    )
+    server.disabled_demo = False
+    personal = server.command("/feedback_notifications")
+    for expected in (
+        "<b>Уведомления об отзывах</b>", "Сейчас: выключены",
+        "Новые оценки и комментарии после сессий на всех ваших станциях.",
+        "Канал: не подключён", "Демонстрационный пример · вымышленные данные",
+        "Новый отзыв", "Все ваши станции:", "Эта станция:",
+    ):
+        assert expected in personal["text"], personal
+    panel = click(server, personal, "Канал отзывов")
+    assert "<b>Канал отзывов</b>" in panel["text"] and "Канал не подключён." in panel["text"]
+    assert "Реакции можно включить в настройках канала." in panel["text"]
+    assert "Все наши станции:" in panel["text"]
+    restored = click(server, panel, "Назад")
+    assert "Все ваши станции:" in restored["text"]
+    help_text = server.command("/help")["text"]
+    for expected in (
+        "/token &lt;token&gt;", "/limit &lt;N&gt;", "/game_updates [название]",
+        "/promocode &lt;minutes&gt;", "/server_description &lt;text&gt;", "Совместимость:",
+    ):
+        assert expected in help_text, help_text
 
 
 def cancel_after_station_change(server):

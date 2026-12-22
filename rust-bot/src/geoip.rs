@@ -31,6 +31,24 @@ impl GeoIp {
         })
     }
 
+    pub(crate) fn coordinates(&self, address: IpAddr) -> Option<(f64, f64)> {
+        use PathElement::Key;
+        let result = self.city.as_ref()?.lookup(address).ok()?;
+        let latitude = result
+            .decode_path::<f64>(&[Key("location"), Key("latitude")])
+            .ok()
+            .flatten()?;
+        let longitude = result
+            .decode_path::<f64>(&[Key("location"), Key("longitude")])
+            .ok()
+            .flatten()?;
+        if (-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude) {
+            Some((latitude, longitude))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn names(&self, address: IpAddr) -> (Option<&str>, Option<&str>) {
         use PathElement::Key;
         let city = self.city.as_ref().and_then(|db| {

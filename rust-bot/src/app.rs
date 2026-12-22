@@ -576,7 +576,7 @@ impl App {
         let _ = self.clear_channel_picker(chat).await;
         let title = html(&title.chars().take(255).collect::<String>());
         Ok(Some(View {
-            text: format!("<b>Подключение канала отзывов</b>\n{title}\n\nПример: ⭐⭐⭐⭐☆\nХорошая сессия\n\nПосле включения будут публиковаться только новые отзывы."),
+            text: format!("<b>Подключение канала отзывов</b>\n{title}\n\n{}\n\nПосле включения будут публиковаться только новые отзывы.", crate::notices::feedback_example(true)),
             rows:vec![
                 vec![button("Включить публикацию", format!("fcc|d={nonce}"))],
                 vec![button("Выбрать другой", "fcb")],
@@ -668,7 +668,23 @@ impl App {
                     "Команды:\n{}",
                     COMMANDS
                         .iter()
-                        .map(|(c, d)| format!("/{c} - {d}"))
+                        .map(|(c, d)| {
+                            let suffix = match *c {
+                                "token" => " &lt;token&gt;",
+                                "limit" => " &lt;N&gt;",
+                                "game_updates" => " [название]",
+                                "promocode" => " &lt;minutes&gt;",
+                                "server_description" => " &lt;text&gt;",
+                                _ => "",
+                            };
+                            let desc = match *c {
+                                "game_updates" => "Настройка сводок обновлений игр и лаунчеров",
+                                "limit" => "Лимит сессий 1..100",
+                                _ => d,
+                            };
+                            format!("/{c}{suffix} - {desc}")
+                        })
+                        .chain(std::iter::once("Совместимость: /station all, /sessions short, /export ..., /dump..., /game...".into()))
                         .collect::<Vec<_>>()
                         .join("\n")
                 )
@@ -864,29 +880,8 @@ impl App {
                             true,
                         )
                         .await?;
-                    let entries = endpoints
-                        .as_array()
-                        .context("invalid endpoints")?
-                        .iter()
-                        .filter_map(|v| {
-                            let endpoint = v["address"]
-                                .as_str()
-                                .or(v["host"].as_str())
-                                .or(v["ip"].as_str())
-                                .or(v["endpoint"].as_str())?;
-                            Some(html(endpoint))
-                        })
-                        .collect::<Vec<_>>();
-                    out.push(format!(
-                        "{}\n{}\n{}",
-                        html(&s.name),
-                        html(s.city_name.as_deref().unwrap_or_default()),
-                        if entries.is_empty() {
-                            "Endpoints не найдены.".into()
-                        } else {
-                            entries.join("\n")
-                        }
-                    ));
+                    let entries = endpoints.as_array().context("invalid endpoints")?;
+                    out.push(view::station_endpoints(s, entries));
                 }
                 if out.is_empty() {
                     "Станции не найдены.".into()
