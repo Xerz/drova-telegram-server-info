@@ -221,7 +221,7 @@ impl App {
             if edit.is_some_and(|id| self.nav.contains_key(&(chat, id))) {
                 return Ok(());
             }
-            self.handle_callback(chat, data, false).await
+            self.handle_callback(chat, data, false, None).await
         } else {
             if message["from"]["id"].as_i64() != Some(chat) {
                 return Ok(());
@@ -286,7 +286,13 @@ impl App {
             }
         }
     }
-    async fn handle_callback(&mut self, chat: i64, data: &str, scoped: bool) -> Result<Out> {
+    async fn handle_callback(
+        &mut self,
+        chat: i64,
+        data: &str,
+        scoped: bool,
+        game_search: Option<&str>,
+    ) -> Result<Out> {
         if data.is_empty() || data.len() > 64 {
             return Ok(EXPIRED.into());
         }
@@ -444,6 +450,17 @@ impl App {
             }
             _ => return Ok(EXPIRED.into()),
         };
+        if let Some(search) = game_search
+            && matches!(
+                cmd,
+                "game_updates" | "game_mode" | "game_add" | "game_remove"
+            )
+        {
+            return Ok(self
+                .game_notice_command(chat, cmd, arg, search, page)
+                .await?
+                .into());
+        }
         self.handle(chat, cmd, arg, page).await
     }
     fn valid_channel_draft(&self, chat: i64) -> Result<Option<&ChannelDraft>> {

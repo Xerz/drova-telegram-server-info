@@ -276,3 +276,8 @@ with tempfile.TemporaryDirectory() as root:
                 print((out+err).decode(errors="replace"))
             assert child.returncode == 0, child.returncode
 print("Offline feedback and watcher smoke passed")
+subprocess.run(
+    [sys.executable, str(pathlib.Path(__file__).with_name("game_updates_menu_smoke.py")),
+     sys.argv[1]],
+    check=True,
+)
