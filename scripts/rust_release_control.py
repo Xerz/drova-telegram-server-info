@@ -13,10 +13,12 @@ import shutil
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
+from scripts import public_registry
 from scripts import rust_release_db as db
 from scripts import rust_release_github as github
 from scripts import rust_release_policy as policy
@@ -154,13 +156,127 @@ def binding(ticket: Record, current: Record, config: str) -> None:
 
 
 def _setting(path: Path, name: str) -> str:
-    found = [
-        line.split("=", 1)[1]
-        for line in path.read_text().splitlines()
-        if line.startswith(name + "=")
-    ]
+    lines = path.read_text().splitlines()
+    found = [line.split("=", 1)[1] for line in lines if line.startswith(name + "=")]
     require(len(found) == 1 and found[0])
+    if name == "UPDATE_PROVIDERS" and any(s.startswith("PUBLIC_AFTER_WATCHER=") for s in lines):
+        require("public" not in found[0].split(","))
+        return found[0] + ",public"
     return found[0]
+
+
+PUBLIC = "rust-watcher/src/public_registry.json"
+# A stage may touch only the public adapter surface, even on installations
+# which also admit unrelated dependency or bot changes without a signature.
+STAGE_PATH = re.compile(
+    r"rust-watcher/src/(?:adapters|platform_tests)\.rs"
+    r"|rust-watcher/src/adapters/[a-z][a-z0-9_]{0,62}\.rs"
+    r"|rust-watcher/examples/probe_[a-z][a-z0-9_]{0,55}\.rs"
+    r"|rust-watcher/tests/source_[a-z][a-z0-9_]{0,55}\.rs"
+    r"|specs/v2/fixtures/platforms/(?!epic)[a-z][a-z0-9_-]{0,80}\.(?:json|xml|txt)"
+    r"|specs/v2/(?:platform-updates|update-source-admission)\.md"
+    r"|docs/update-sources/[a-z][a-z0-9_-]{0,80}\.(?:md|json)"
+)
+
+
+def _registry_file(client: github.Reader, ref: str) -> bytes:
+    data = client.get(f"/contents/{PUBLIC}?ref={ref}")
+    require(data["type"] == "file" and data["encoding"] == "base64" and data["path"] == PUBLIC)
+    require(0 < data["size"] <= public_registry.MAX_BYTES)
+    raw = base64.b64decode("".join(data["content"].split()), validate=True)
+    require(len(raw) == data["size"])
+    return raw
+
+
+def registry_update(
+    client: github.Reader, candidate: Record, *, installed: bool = True, bootstrap: bool = False
+) -> list[Record]:
+    """Validate immutable GitHub refs as data. Never load modules from the candidate."""
+    require(candidate["changes"][PUBLIC] == "100644")
+    legacy = json.loads(db.REGISTRY.read_bytes())
+    after = _registry_file(client, candidate["head"])
+    local = db.REGISTRY.with_name("public_registry.json")
+    if bootstrap and not public_registry.validate(after, legacy):
+        # The signed release that introduces the empty file has no base blob.
+        require(installed and not public_registry.validate(local.read_bytes(), legacy))
+        return []
+    before = _registry_file(client, candidate["base"])
+    records = public_registry.transition(before, after, legacy)
+    old = public_registry.validate(before, legacy)
+    if installed:
+        require(
+            not local.is_symlink() and public_registry.validate(local.read_bytes(), legacy) == old
+        )
+    changes = candidate["changes"]
+    if len(records) == len(old):
+        # A separate, data-only activation means the previous image has these IDs.
+        require(set(changes) == {PUBLIC})
+    else:
+        require(any(p.startswith("docs/update-sources/") and p.endswith(".md") for p in changes))
+        for row in records[len(old) :]:
+            fixture = f"specs/v2/fixtures/platforms/public-{row['key']}.json"
+            require(changes.get(fixture) == "100644")
+    return records
+
+
+def backup_registry(folder: Path) -> None:
+    local = db.REGISTRY.with_name("public_registry.json")
+    require(local.is_file() and not local.is_symlink())
+    old = folder / local.name
+    raw = local.read_bytes()
+    public_registry.validate(raw, json.loads(db.REGISTRY.read_bytes()))
+    with old.open("xb") as out:
+        os.fchmod(out.fileno(), 0o600)
+        out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
+    require(old.read_bytes() == raw)
+
+
+def save_registry(folder: Path, records: list[Record]) -> None:
+    """Save both versions outside the containers before starting the new writer."""
+    local = db.REGISTRY.with_name("public_registry.json")
+    folder.mkdir(mode=0o700, exist_ok=True)
+    backup_registry(folder)
+    # The file is a JSON array, unlike the controller's other JSON records.
+    with tempfile.NamedTemporaryFile(dir=local.parent, delete=False) as f:
+        f.write(json.dumps(records, ensure_ascii=False, separators=(",", ":")).encode())
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, local)
+    for path in (folder, local.parent):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def observed(path: Path, ids: set[str], since: float) -> bool:
+    """Health of unrelated providers cannot prove a new target was polled."""
+    found = set()
+    with closing(db._connect(path, standalone=False)) as con:
+        con.execute("BEGIN")
+        catalog = con.execute("SELECT catalog_updated_at FROM watcher_meta WHERE id=1").fetchone()
+        if not catalog or not catalog[0] or catalog[0] < since:
+            return False
+        for obj_id, payload in con.execute(
+            "SELECT id,payload FROM update_objects WHERE active=1 AND provider='public'"
+        ):
+            if obj_id not in ids:
+                continue
+            row = db._parse(payload, "provider")
+            ts = row.get("last_success_at")
+            if (
+                row.get("id") == obj_id
+                and row.get("buildid")
+                and row.get("version")
+                and not row.get("error_code")
+                and ts
+                and since <= datetime.fromisoformat(ts).timestamp() <= time.time()
+            ):
+                found.add(obj_id)
+    return found == ids
 
 
 def manual(client: github.Reader, candidate: Record) -> bool:
@@ -178,13 +294,30 @@ def manual(client: github.Reader, candidate: Record) -> bool:
             return raw
 
         files[path] = (content(candidate["base"]), content(candidate["head"]))
-    return policy.sensitive(changes, files)
+    if PUBLIC not in changes:
+        return policy.sensitive(changes, files)
+    other = {p: mode for p, mode in changes.items() if p != PUBLIC}
+    if any(mode != "100644" or not STAGE_PATH.fullmatch(p) for p, mode in other.items()):
+        return True
+    try:
+        registry_update(client, candidate, installed=False)
+    except (ValueError, KeyError, TypeError):
+        return True
+    return False
 
 
 class Stores:
     def __init__(self, root: Path, helper: str):
         self.root = root
         self.providers = _setting(root / "watcher.env", "UPDATE_PROVIDERS")
+        self.predecessor = next(
+            (
+                s.split("=", 1)[1]
+                for s in (root / "watcher.env").read_text().splitlines()
+                if s.startswith("PUBLIC_AFTER_WATCHER=")
+            ),
+            None,
+        )
         self.helper = helper
 
     def capture(self, folder: Path) -> None:
@@ -201,6 +334,13 @@ class Stores:
     def verify(self, images: Pair | None = None) -> None:
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             folder = Path(temp)
+            if images and images["watcher"] == self.predecessor:
+                # The pre-bootstrap binary rejects unknown provider names.
+                prior = Stores(self.root, self.helper)
+                prior.providers = self.providers.removesuffix(",public")
+                prior.capture(folder)
+                prior.rehearse(folder, images)
+                return
             self.capture(folder)
             if images:
                 self.rehearse(folder, images)
@@ -216,6 +356,7 @@ class Stores:
     def backup(self, dest: Path, previous: Pair) -> None:
         dest.mkdir(mode=0o700)
         self.capture(dest)
+        backup_registry(dest)
         for name in (
             *CONFIG_FILES,
             "accepted.json",
@@ -360,6 +501,9 @@ class Controller:
         c = ticket["candidate"]
         require(github.discover(self.client, self.pr) == c)
         require(ticket["manual"] or not manual(self.client, c))
+        if PUBLIC in c["changes"]:
+            require("public" in self.stores.providers.split(","))
+            registry_update(self.client, c, bootstrap=ticket["manual"])
         space(self.root)
         self.runtime.verify(ticket["previous"])
         self.runtime.ready(ticket["previous"])
@@ -408,6 +552,19 @@ class Controller:
         merged_sha = self.client.get(f"/pulls/{self.pr}")["merge_commit_sha"]
         require(re.fullmatch("[a-f0-9]{40}", merged_sha))
         folder = self.job / "recovery"
+        records = (
+            registry_update(self.client, c, bootstrap=ticket["manual"])
+            if PUBLIC in c["changes"]
+            else None
+        )
+
+        activated = (
+            {f"public:{r['key']}" for r in records if r["enabled"]}
+            - db._registry()["public"]["entries"].keys()
+            if records is not None
+            else set()
+        )
+        since = 0.0
 
         def preflight() -> None:
             space(self.root)
@@ -422,11 +579,20 @@ class Controller:
             require(self.client.get(f"/pulls/{self.pr}")["merge_commit_sha"] == merged_sha)
 
         def backup() -> None:
+            nonlocal since
             self.stores.backup(folder / "backup", old)
             self.protected()
             require(github.merged(self.client, self.pr, c))
+            if records is not None:
+                save_registry(folder, records)
+                since = time.time()
 
         def postflight() -> None:
+            if activated:
+                deadline = time.monotonic() + 120
+                while not observed(self.root / STORES[1], activated, since):
+                    require(time.monotonic() < deadline)
+                    time.sleep(2)
             self.stores.verify()
             self.runtime.ready(new)
 

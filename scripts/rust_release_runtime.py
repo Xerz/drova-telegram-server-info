@@ -23,6 +23,7 @@ NETWORK = "drova-rust"
 LABEL = "ru.drova.release.role"
 GEO = ("GeoLite2-City.mmdb", "GeoLite2-ASN.mmdb")
 READY_WAIT = 180.0
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 REQUIRED = {
     "bot": {"TELEGRAM_BOT_TOKEN", "BOT_SECRET_KEY", "STEAM_WATCHER_TOKEN", "GAME_UPDATES_ENABLED"},
     "watcher": {"STEAM_WATCHER_TOKEN", "UPDATE_PROVIDERS"},
@@ -34,6 +35,7 @@ OPTIONAL = {
         "EPIC_CLIENT_SECRET",
         "STEAM_POLL_SECONDS",
         "STEAM_CATALOG_SECONDS",
+        "PUBLIC_AFTER_WATCHER",
     },
 }
 PROVIDERS = {
@@ -47,6 +49,7 @@ PROVIDERS = {
     "wargaming",
     "lesta",
     "nte",
+    "public",
 }
 BASE_ENV = {"LANG", "LC_ALL", "PATH", "HOME", "TZ"}
 
@@ -208,7 +211,7 @@ class Runtime:
         except (OSError, subprocess.SubprocessError, UnicodeError):
             raise Blocked("docker-" + args[0]) from None
 
-    def _settings(self) -> dict[str, dict[str, str]]:
+    def _settings(self, watcher_image: str | None = None) -> dict[str, dict[str, str]]:
         root = self.root
         _require(
             root.is_absolute()
@@ -227,6 +230,15 @@ class Runtime:
             "configuration",
         )
         providers = set(watcher["UPDATE_PROVIDERS"].split(","))
+        predecessor = watcher.get("PUBLIC_AFTER_WATCHER")
+        if predecessor is not None:
+            _require(
+                IMAGE_ID.fullmatch(predecessor)
+                and isinstance(watcher_image, str)
+                and IMAGE_ID.fullmatch(watcher_image)
+                and "public" not in providers,
+                "provider-handoff",
+            )
         _require(
             providers <= PROVIDERS
             and all(
@@ -266,6 +278,12 @@ class Runtime:
         signature.update(json.dumps(env, sort_keys=True).encode())
         _require(self._fingerprint in (None, signature.hexdigest()), "configuration-changed")
         self._fingerprint = signature.hexdigest()
+        # Pin the complete host configuration above. Only the derived provider
+        # list belongs in Docker, including on a return to the exact old image.
+        if predecessor is not None:
+            del watcher["PUBLIC_AFTER_WATCHER"]
+            if watcher_image != predecessor:
+                watcher["UPDATE_PROVIDERS"] += ",public"
         return env
 
     def _network(self) -> None:
@@ -282,13 +300,13 @@ class Runtime:
         )
 
     def verify(self, images: dict[str, str]) -> None:
-        self._settings()
         _require(
             images.keys() == UID.keys()
             and len(set(images.values())) == 2
-            and all(re.fullmatch(r"sha256:[0-9a-f]{64}", value) for value in images.values()),
+            and all(IMAGE_ID.fullmatch(value) for value in images.values()),
             "image",
         )
+        self._settings(images["watcher"])
         self._network()
         for role, image in images.items():
             info = _one(self._call("image", "inspect", image))
@@ -404,8 +422,8 @@ class Runtime:
     def _pair(
         self, images: dict[str, str], status: str, expected: dict[str, str] | None = None
     ) -> dict[str, dict[str, Any]]:
-        env = self._settings()
         _require(images.keys() == UID.keys(), "images")
+        env = self._settings(images["watcher"])
         pair = {
             role: self._inspect(
                 role, images[role], env[role], status, expected=expected[role] if expected else None
@@ -490,7 +508,7 @@ class Runtime:
         )
         self.verify(images)
         if images != old:
-            env = self._settings()
+            env = self._settings(images["watcher"])
             created: dict[str, tuple[str, str]] = {}
             # Consume the one-shot handoff before the first ambiguous Docker command.
             proof = self._stopped

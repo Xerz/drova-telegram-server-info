@@ -371,11 +371,15 @@ impl Store {
         let active = current.is_some();
         if let Some(mut object) = current {
             if let Some(old) = object.buildid.as_ref().filter(|old| *old != build) {
+                let mut event_object = object.clone();
+                if !crate::public_registry::retain_current_games(&mut event_object) {
+                    return Ok(());
+                }
                 let (stream_id, _, _) = meta(&tx)?;
                 tx.execute("INSERT INTO update_journal(payload) VALUES('{}')", [])?;
                 let seq = tx.last_insert_rowid();
                 let mut event = Event {
-                    object: object.clone(),
+                    object: event_object,
                     stream_id,
                     seq,
                     branch: object.channel.clone(),

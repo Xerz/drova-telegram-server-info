@@ -154,6 +154,8 @@ class Host:
             return subprocess.CompletedProcess(command, int(self.issue == "geo"), "", "")
         assert "docker" in command[0] and TOKEN not in " ".join(command)
         assert not any("TELEGRAM_BOT_TOKEN=" in item for item in command)
+        assert "PUBLIC_AFTER_WATCHER" not in options["env"]
+        assert "PUBLIC_AFTER_WATCHER" not in command
         assert "unix:///var/run/docker.sock" in command
         args = command[command.index("--config") + 2 :]
         self.calls.append(args)
@@ -266,6 +268,117 @@ def test_full_transition_then_return_to_previous_ids(host: Host) -> None:
     assert host.head_user == 10002
     assert len(host.containers) == 2
     assert [a[0] for a in host.calls].count("start") == 4
+
+
+def _watcher_settings(host: Host, providers: str, pin: str | None = None) -> None:
+    config = f"STEAM_WATCHER_TOKEN={TOKEN}\nUPDATE_PROVIDERS={providers}\n"
+    if pin is not None:
+        config += f"PUBLIC_AFTER_WATCHER={pin}\n"
+    (host.root / "watcher.env").write_text(config)
+
+
+def _replace_providers(host: Host, providers: str) -> None:
+    env = host.info(NAMES["watcher"])["Config"]["Env"]
+    index = next(i for i, setting in enumerate(env) if setting.startswith("UPDATE_PROVIDERS="))
+    env[index] = "UPDATE_PROVIDERS=" + providers
+
+
+@pytest.mark.parametrize(
+    ("providers", "pin", "next_providers"),
+    [
+        ("wuwa,steam,bsg", OLD["watcher"], "wuwa,steam,bsg,public"),
+        ("steam,public", None, "steam,public"),
+        ("steam", None, "steam"),
+    ],
+)
+def test_public_provider_handoff_and_rollback(
+    host: Host, providers: str, pin: str | None, next_providers: str
+) -> None:
+    _watcher_settings(host, providers, pin)
+    _replace_providers(host, providers)
+    runtime = rt.Runtime(host.root)
+    for old, new, expected in ((OLD, NEW, next_providers), (NEW, OLD, providers)):
+        runtime.verify(old)
+        runtime.verify(new)
+        runtime.ready(old)
+        runtime.stop(old)
+        runtime.start(new)
+        runtime.ready(new)
+        env = host.info(NAMES["watcher"])["Config"]["Env"]
+        assert f"UPDATE_PROVIDERS={expected}" in env
+        assert all(not value.startswith("PUBLIC_AFTER_WATCHER=") for value in env)
+
+
+@pytest.mark.parametrize(
+    ("providers", "pin"),
+    [
+        ("steam,public", OLD["watcher"]),
+        ("steam", ""),
+        ("steam", "sha256:" + "A" * 64),
+        ("steam", "sha256:" + "a" * 63),
+        ("steam", "a" * 64),
+        ("steam", OLD["watcher"] + "0"),
+        ("steam", OLD["watcher"] + "\nPUBLIC_AFTER_WATCHER=" + NEW["watcher"]),
+    ],
+)
+def test_invalid_public_provider_handoff_stops_before_docker(
+    host: Host, providers: str, pin: str
+) -> None:
+    _watcher_settings(host, providers, pin)
+    with pytest.raises(rt.Blocked):
+        rt.Runtime(host.root).verify(NEW)
+    assert not host.calls
+
+
+def test_public_provider_must_match_each_running_image(host: Host) -> None:
+    _watcher_settings(host, "steam", OLD["watcher"])
+    runtime = rt.Runtime(host.root)
+    _replace_providers(host, "steam,public")
+    with pytest.raises(rt.Blocked, match="environment"):
+        runtime.stop(OLD)
+    assert not any(a[0] == "stop" for a in host.calls)
+    _replace_providers(host, "steam")
+    runtime.stop(OLD)
+    runtime.start(NEW)
+    _replace_providers(host, "steam")
+    with pytest.raises(rt.Blocked, match="environment"):
+        runtime.ready(NEW)
+
+
+def test_public_provider_follows_watcher_even_if_only_bot_changes(host: Host) -> None:
+    _watcher_settings(host, "steam", OLD["watcher"])
+    runtime = rt.Runtime(host.root)
+    bot_only = {**OLD, "bot": NEW["bot"]}
+    later = {**NEW, "watcher": "sha256:" + "f" * 64}
+    for old, new in ((OLD, bot_only), (bot_only, NEW), (NEW, later), (later, NEW)):
+        runtime.stop(old)
+        runtime.start(new)
+        runtime.ready(new)
+        expected = "steam" if new == bot_only else "steam,public"
+        assert f"UPDATE_PROVIDERS={expected}" in host.info(NAMES["watcher"])["Config"]["Env"]
+
+
+def test_public_pin_is_part_of_configuration_even_if_effective_env_is_unchanged(host: Host) -> None:
+    _watcher_settings(host, "steam", OLD["watcher"])
+    runtime = rt.Runtime(host.root)
+    runtime.stop(OLD)
+    _watcher_settings(host, "steam")
+    with pytest.raises(rt.Blocked, match="configuration-changed"):
+        runtime.start(NEW)
+    assert not any(a[0] in ("create", "start", "rm") for a in host.calls)
+
+
+def test_public_provider_failed_stage_can_restart_predecessor_unchanged(host: Host) -> None:
+    _watcher_settings(host, "steam", OLD["watcher"])
+    runtime = rt.Runtime(host.root)
+    runtime.stop(OLD)
+    host.issue = "create"
+    with pytest.raises(rt.NeverStarted):
+        runtime.start(NEW)
+    host.issue = ""
+    runtime.start(OLD)
+    runtime.ready(OLD)
+    assert "UPDATE_PROVIDERS=steam" in host.info(NAMES["watcher"])["Config"]["Env"]
 
 
 @pytest.mark.parametrize("issue", ["kill", "marker", "uncertain"])
@@ -410,6 +523,7 @@ def test_stopped_marker_may_not_change_while_backing_up(host: Host) -> None:
         "TELEGRAM_BOT_TOKEN=duplicate",
         "DROVA_BASE_URL=https://untrusted.invalid",
         "EPIC_CLIENT_SECRET=wrong-role",
+        "PUBLIC_AFTER_WATCHER=" + OLD["watcher"],
     ],
 )
 def test_isolated_credentials(host: Host, line: str) -> None:

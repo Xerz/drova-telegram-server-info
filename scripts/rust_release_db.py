@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -198,7 +199,26 @@ def _providers(raw: str) -> set[str]:
 
 
 def _registry() -> dict[str, Any]:
-    return _parse(REGISTRY.read_text(), "registry")
+    from scripts.public_registry import MAX_BYTES, validate
+
+    registry = _parse(REGISTRY.read_text(), "registry")
+    path = REGISTRY.with_name("public_registry.json")
+    _regular(path, "registry")
+    try:
+        with path.open("rb") as stream:
+            records = validate(stream.read(MAX_BYTES + 1), registry)
+    except (OSError, ValueError):
+        raise Blocked("registry") from None
+
+    # Store only approved identities. A dormant binary may understand a future
+    # identity for rollback, but the host must not admit its rows until activation.
+    entries = {f"public:{row['key']}": row for row in records if row["enabled"]}
+    edges: set[tuple[str, str]] = set()
+    for name, row in entries.items():
+        edges.update((name, launcher) for launcher in row.get("launchers", []))
+        edges.update((game, name) for game in row.get("games", []))
+    registry["public"] = {"entries": entries, "edges": edges}
+    return registry
 
 
 def _number(value: object) -> bool:
@@ -230,21 +250,45 @@ def _object(obj: dict[str, Any], registry: dict[str, Any], reason: str) -> None:
         _date(obj["last_success_at"], reason)
     for field in ("news_url", "external_id"):
         require(isinstance(obj.get(field, ""), str), reason)
-    for field in ("related_games", "linked_objects"):
-        require(isinstance(obj.get(field, []), list), reason)
-        for link in obj.get(field, []):
-            _game_id(link, reason)
     app = obj.get("appid")
     channel, kind, coverage = (
         obj.get("channel", "public"),
         obj.get("kind", "game"),
         obj.get("coverage", "full"),
     )
+    # Historical events can contain only the subset present in that catalog.
+    # Check both directions, including links on existing provider objects.
+    for field, role in (("linked_objects", "game"), ("related_games", "launcher")):
+        links = obj.get(field, [])
+        require(isinstance(links, list), reason)
+        seen: set[str] = set()
+        for link in links:
+            _game_id(link, reason)
+            if provider == "public" or link.startswith("public:"):
+                edge = (name, link) if role == "game" else (link, name)
+                require(
+                    kind == role and link not in seen and edge in registry["public"]["edges"],
+                    reason,
+                )
+                seen.add(link)
     if provider == "steam":
         require(type(app) is int and 0 < app < 2**32 and name == f"steam:{app}", reason)
         require((channel, kind, coverage) == ("public", "game", "full"), reason)
         if obj.get("buildid") is not None:
             require(re.fullmatch(r"[0-9]{1,256}", obj["buildid"]) and int(obj["buildid"]), reason)
+    elif provider == "public":
+        entry = registry["public"]["entries"].get(name)
+        require(
+            entry is not None
+            and app is None
+            and coverage == "full"
+            and not obj.get("news_url")
+            and channel == entry["channel"]
+            and kind == entry["kind"]
+            and obj.get("external_id") == entry["external_id"]
+            and (kind != "launcher" or obj.get("related_games")),
+            reason,
+        )
     else:
         require(isinstance(provider, str) and provider in registry and app is None, reason)
         platform = registry[provider]
@@ -315,6 +359,8 @@ def _watcher(db: sqlite3.Connection, providers: set[str], quick: bool) -> tuple[
             "journal",
         )
         _object(event, registry, "journal")
+        if event.get("provider") == "public":
+            require(event.get("branch", "public") == event.get("channel", "public"), "journal")
         _date(event.get("observed_at"), "journal")
         old = event.get("previous_buildid")
         require(
@@ -852,4 +898,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # The sandbox invokes this trusted checkout with python -I from another cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     raise SystemExit(main())
