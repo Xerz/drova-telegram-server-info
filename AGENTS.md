@@ -41,7 +41,25 @@ The Python source below is retained for compatibility and historical imports.
 
    Never operate the controller, use SSH or Docker on the VPS, or request
    production secrets.
-5. Report the PR URL, check URLs, commit, image IDs, final server status and any
+5. **Wait for the production result after merge**, including when resuming an
+   already merged PR. Read the merged PR's full `merge_commit_sha`. Poll
+   `GET /repos/Xerz/drova-telegram-server-info/commits/{merge_commit_sha}/statuses`
+   for the newest `drova/deployment` on that exact commit. Verify its creator
+   is `drova-release-gate-xerz[bot]` (type `Bot`). Never substitute the PR head,
+   the latest `main`, CI or `drova/release-gate` for this evidence.
+   - While absent or `pending` (`Deployment in progress`), keep checking every
+     30–60 seconds. If still unresolved after 30 minutes, report the deployment
+     as unconfirmed with the PR URL, merge SHA and last known status.
+   - Only `success` with `Deployment healthy` confirms installation.
+   - On `failure` with `Deployment rolled back`, **immediately tell the owner
+     in this chat** “Произошёл откат PR №… на проде. Бот и watcher вернулись
+     на предыдущую версию.” Include the PR URL, full merge SHA and status.
+     Stop. Do not retry the release or open a replacement PR on your own.
+   - On `error` (`Deployment requires owner attention`), an unexpected status
+     or creator, or an inaccessible result, immediately report the blocker,
+     PR URL and merge SHA. Say that the deployment is unconfirmed and needs
+     owner review. Never infer a rollback from a missing or failed check.
+6. Report the PR URL, check URLs, commit, image IDs, final server status and any
    rollback or unresolved work. Distinguish built, tested, merged and installed.
    If server readiness cannot be verified, report the deployment as unconfirmed.
 
