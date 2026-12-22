@@ -230,6 +230,7 @@ fn consumes_action(data: &str) -> bool {
             | "um"
             | "ua"
             | "ur"
+            | "ub"
             | "ry"
             | "rn"
     )
@@ -1070,6 +1071,7 @@ impl App {
                                     | "um"
                                     | "ua"
                                     | "ur"
+                                    | "ub"
                                     | "ry"
                                     | "rn"
                             );

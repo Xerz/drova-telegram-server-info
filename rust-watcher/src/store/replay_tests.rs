@@ -21,7 +21,7 @@ fn replay_platform_snapshot() -> Result<()> {
          INSERT INTO main.update_journal SELECT * FROM source.update_journal;
          DETACH DATABASE source;",
     )?;
-    let mut store = Store(conn, None);
+    let mut store = Store(conn, None, None);
     let stream = meta(&store.0)?.0;
     let tail: i64 =
         store

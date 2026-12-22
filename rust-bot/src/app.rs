@@ -370,6 +370,7 @@ impl App {
                 }
             }
             "un" | "up" => ("game_updates", ""),
+            "ub" => ("game_bulk", ""),
             "um" => match (values.get("c"), values.get("m")) {
                 (Some(&mode), None) | (None, Some(&mode))
                     if matches!(mode, "off" | "all" | "all_supported" | "selected") =>
@@ -453,7 +454,7 @@ impl App {
         if let Some(search) = game_search
             && matches!(
                 cmd,
-                "game_updates" | "game_mode" | "game_add" | "game_remove"
+                "game_updates" | "game_mode" | "game_add" | "game_remove" | "game_bulk"
             )
         {
             return Ok(self
@@ -676,6 +677,7 @@ impl App {
                 | "game_mode"
                 | "game_add"
                 | "game_remove"
+                | "game_bulk"
         ) {
             return Ok(self.notice_command(chat, cmd, args, page).await?.into());
         }

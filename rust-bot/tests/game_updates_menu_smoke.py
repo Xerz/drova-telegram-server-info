@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 from datetime import UTC, datetime
 
 from sessions_navigation_smoke import ROOT, Handler, Harness, click
@@ -17,6 +18,25 @@ class FeedHandler(Handler):
         path = self.path.split("?", 1)[0]
         if path.startswith("/v2/"):
             assert self.headers["Authorization"] == "Bearer fixture-watcher"
+        if getattr(self.server, "station_products", None) is not None:
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            if path == "/server-manager/servers":
+                assert query.get("user_id") == "test-owner"
+                self.reply([
+                    {"uuid": "alpha", "name": "Hidden", "state": "OFFLINE", "published": False,
+                     "user_id": "test-owner"},
+                    {"uuid": "beta", "name": "Public", "state": "BUSY", "published": True,
+                     "user_id": getattr(self.server, "station_owner", "test-owner")},
+                ])
+                return
+            if path.startswith("/server-manager/serverproduct/list4edit2/"):
+                assert query.get("user_id") == "test-owner"
+                station = path.rsplit("/", 1)[-1]
+                if station == self.server.fail_station:
+                    self.send_error(503)
+                else:
+                    self.reply(self.server.station_products[station])
+                return
         if path == "/v2/games":
             if self.server.feed is None:
                 self.send_error(503)
@@ -99,8 +119,11 @@ def main():
             assert labels(filtered).count("＋ Demo 13 · Steam") == 1
             filtered = click(server, filtered, "＋ Demo 13 · Steam")
             assert "Выбрано игр: 1" in filtered["text"] and "Страница 2/2" in filtered["text"]
+            assert "Режим: Выключено" in filtered["text"]
+            filtered = click(server, filtered, "← Страница")
             assert "✓ Demo 13 · Steam" in labels(filtered)
             filtered = click(server, filtered, "✓ Demo 13 · Steam")
+            filtered = click(server, filtered, "Страница →")
             assert "Выбрано игр: 0" in filtered["text"] and "Страница 2/2" in filtered["text"]
 
             filtered = click(server, filtered, "Все поддерживаемые игры")
@@ -137,6 +160,144 @@ def main():
             missing = server.command("/game_updates <missing>")
             assert "Поиск: &lt;missing&gt;" in missing["text"]
             assert "Игры не найдены." in missing["text"]
+            # Existing subscription period and pending part must survive bulk edits.
+            ids = {f"p{i}": f"00000000-0000-4000-8000-{i:012}" for i in range(1, 6)}
+            feed["catalog_updated_at"] = datetime.now(UTC).isoformat()
+            feed["drova_product_map"] = {
+                ids["p1"]: "steam:13", ids["p2"]: "hoyo:test", ids["p3"]: "steam:2",
+                ids["p4"]: "bsg:test",
+            }
+            server.station_products = {
+                "alpha": [
+                    {"productId": ids["p1"], "enabled": True, "published": False,
+                     "available": False},
+                    {"productId": ids["p3"], "enabled": False},
+                ],
+                "beta": [
+                    {"productId": ids["p1"], "enabled": True},
+                    {"productId": ids["p2"], "enabled": True},
+                    {"productId": ids["p5"], "enabled": True},
+                ],
+            }
+            server.fail_station = None
+            db_path = pathlib.Path(directory) / "data/test.sqlite3"
+            with sqlite3.connect(db_path) as db:
+                db.execute(
+                    "UPDATE notice_subscriptions SET mode='all_supported',suspended=1,"
+                    "cursor='fixture:42',initialized=1,game_policy=? WHERE kind='games'",
+                    (json.dumps({"mode": "all_supported", "selected": {"steam:1": 13.5},
+                                 "enabled_since": 12.5, "suspended": True}),),
+                )
+                db.execute(
+                    "INSERT INTO notice_events(chat_id,kind,event_key,body,due,exact)"
+                    "VALUES(100,'games','legacy-digest:fixture','accepted pending text',"
+                    "4102444800,1)"
+                )
+            def snapshot():
+                with sqlite3.connect(db_path) as db:
+                    sub = db.execute(
+                        "SELECT mode,cursor,initialized,suspended,game_policy"
+                        " FROM notice_subscriptions WHERE kind='games'"
+                    ).fetchone()
+                    queue = db.execute(
+                        "SELECT event_key,body,due,exact FROM notice_events WHERE kind='games'"
+                        " ORDER BY event_key"
+                    ).fetchall()
+                    return sub, queue
+            before, queue_before = snapshot()
+            panel = server.command("/game_updates")
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Режим: Все поддерживаемые игры" in panel["text"]
+            assert "Выбрано игр: 3" in panel["text"]
+            assert labels(panel)[5:8] == [
+                "✓ A <Resources> · HoYoverse · только ресурсы",
+                "✓ Demo 01 · Steam", "✓ Demo 13 · Steam",
+            ], labels(panel)
+            sub, queued = snapshot()
+            assert sub[:4] == before[:4] and queued == queue_before
+            selected = json.loads(sub[4])
+            assert selected["enabled_since"] == 12.5
+            assert selected["selected"]["steam:1"] == 13.5
+            assert set(selected["selected"]) == {"steam:1", "steam:13", "hoyo:test"}
+            assert selected["selected"]["steam:13"] > 13.5
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert snapshot() == (sub, queued)
+            # One successful station and one 503 must produce no partial edit.
+            server.station_products["alpha"].append({"productId": ids["p4"], "enabled": True})
+            server.fail_station = "beta"
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Не удалось получить полный список игр на станциях" in panel["text"]
+            assert snapshot() == (sub, queued)
+            server.fail_station = None
+            server.station_products["beta"].append({"productId": ids["p3"], "enabled": "true"})
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Не удалось получить полный список игр на станциях" in panel["text"]
+            assert snapshot() == (sub, queued)
+            server.station_products["beta"].pop()
+            mapping = feed.pop("drova_product_map")
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Не удалось получить полный список игр на станциях" in panel["text"]
+            assert snapshot() == (sub, queued)
+            feed["drova_product_map"] = mapping
+            server.station_owner = "foreign-owner"
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Не удалось получить полный список игр на станциях" in panel["text"]
+            assert snapshot() == (sub, queued)
+            server.station_owner = "test-owner"
+            panel = click(server, panel, "Обновить")
+            panel = click(server, panel, "＋ Demo 02 · Steam · нет данных")
+            added, added_queue = snapshot()
+            assert added[:4] == sub[:4] and added_queue == queued
+            assert json.loads(added[4])["selected"]["steam:1"] == 13.5
+            assert "steam:2" in json.loads(added[4])["selected"]
+            assert "Режим: Все поддерживаемые игры" in panel["text"]
+            panel = click(server, panel, "✓ Demo 02 · Steam · нет данных")
+            removed, removed_queue = snapshot()
+            assert removed[:4] == sub[:4] and removed_queue == queued
+            assert json.loads(removed[4])["selected"] == selected["selected"]
+            # Explicit selected activation preserves the chosen list; old mode period
+            # is discarded only now (not on bulk/manual selection).
+            panel = click(server, panel, "Выбранные игры")
+            activated, activated_queue = snapshot()
+            assert activated[0] == "selected:hoyo:test,steam:1,steam:13"
+            assert activated[1:3] == sub[1:3] and activated[3] == 0
+            assert json.loads(activated[4])["selected"] == selected["selected"]
+            assert all(body is None for _, body, _, _ in activated_queue)
+            assert "Режим: Выбранные игры" in panel["text"]
+            # A now-absent selection is still removable, and exact/unknown
+            # already accepted parts are never guessed or discarded on removal.
+            with sqlite3.connect(db_path) as db:
+                policy = json.loads(activated[4])
+                policy["selected"]["steam:999"] = 20.0
+                db.execute(
+                    "UPDATE notice_subscriptions SET mode=?,game_policy=? WHERE kind='games'",
+                    ("selected:hoyo:test,steam:1,steam:13,steam:999", json.dumps(policy)),
+                )
+                for key, body, exact in [
+                    ("fixture:43", "• <b>Fixture</b> · <code>1</code>\n"
+                     "<i>Обнаружено (UTC): 2025-01-02T18:45:00.000Z"
+                     " · steam:13 · steam · game</i>", 0),
+                    ("fixture:44", "• <b>Other</b> · <code>1</code>\n"
+                     "<i>Обнаружено (UTC): 2025-01-02T18:45:00.000Z"
+                     " · steam:1 · steam · game</i>", 0),
+                    ("legacy-digest:other", "accepted exact part", 1),
+                ]:
+                    db.execute(
+                        "INSERT INTO notice_events(chat_id,kind,event_key,body,due,exact)"
+                        "VALUES(100,'games',?,?,4102444800,?)", (key, body, exact),
+                    )
+            panel = server.command("/game_updates")
+            assert "✓ steam:999 · Steam · нет в каталоге" in labels(panel)
+            panel = click(server, panel, "✓ steam:999 · Steam · нет в каталоге")
+            assert "✓ steam:999 · Steam · нет в каталоге" not in labels(panel)
+            panel = click(server, panel, "✓ Demo 13 · Steam")
+            _, pending = snapshot()
+            bodies = {key: body for key, body, _, _ in pending}
+            assert bodies["fixture:43"] is None
+            assert "Other" in bodies["fixture:44"]
+            assert bodies["legacy-digest:other"] == "accepted exact part"
+
+
         finally:
             child.terminate()
             out, err = child.communicate(timeout=10)

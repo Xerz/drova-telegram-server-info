@@ -61,6 +61,19 @@ search/pagination controls. Unavailable watcher data shows an explicit warning a
 a refresh button; unknown coverage is not shown as a successful zero count. The
 Rust inline panel preserves its search and page during navigation and refresh.
 
+The game panel sorts saved manual selections first (each group alphabetically), even
+when All or Off is active. "Добавить игры моих станций в выбранные" takes a one-time
+union of supported games explicitly enabled on any merchant-owned station. A complete
+authenticated station/product snapshot and a mapping from the watcher’s current public
+catalog are required; a partial/invalid snapshot does not edit selection. Hidden/offline
+stations and enabled games that are unpublished/unavailable are included. Unknown
+products are not matched by title. The button adds without deleting prior choices or
+switching the mode; manual add/remove works the same way. An explicit mode selection can
+activate the chosen games. Existing choices keep activation timestamps and pending
+notifications on additive edits. An idempotent repeat does not reset cursor or activation.
+The automatic station-following mode is not part of this one-time selection feature.
+
+
 Selecting a game includes supported linked launchers/resources. Shared launcher events
 are delivered once, eligible only after activation of at least one related game. Removal
 of the last eligible relation discards pending events; removing one of several keeps them.

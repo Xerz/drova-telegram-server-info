@@ -9,6 +9,8 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 ME = 200
 CHAT = 100
@@ -21,6 +23,7 @@ preview_nonces = []
 LONG = "начало<&\"Ω😀" * 280 + "финал-отзыва"
 polls = 0
 watcher_polls = 0
+watcher_observed = None
 boot_epoch = int(time.time() * 1000)
 done = threading.Event()
 request_membership = threading.Event()
@@ -68,7 +71,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        global polls, watcher_polls
+        global polls, watcher_polls, watcher_observed
         path = self.path.split("?",1)[0]
         if path.startswith("/v2/"):
             assert self.headers["Authorization"] == "Bearer fake-watcher"
@@ -99,9 +102,11 @@ class Stub(http.server.BaseHTTPRequestHandler):
                     ).fetchone()
                     is not None
                 )
+            if ready and watcher_observed is None:
+                watcher_observed = datetime.now(UTC)
             self.send_body({"events":[] if not ready else [{"id":"steam:1","title":"Synthetic game",
                 "stream_id":"synthetic-stream","provider":"steam","seq":42,"buildid":"new",
-                "observed_at":"2026-12-15T18:14:00Z",
+                "observed_at":watcher_observed.isoformat(),
                 "news_url":"https://store.steampowered.com/news/app/1"}],
                 "next_cursor":f"stream:{watcher_polls}","has_more":False})
         elif path in response:
@@ -124,7 +129,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
             assert args["allowed_updates"] == ["message", "callback_query", "my_chat_member"]
             if args["offset"] == 0:
                 result = [message(1,"/token fake-only"),message(2,f"/feedback_channel {CHANNEL}"),
-                    cb(3,"fm|c=on"),cb(4,"fcm|d=wrong|c=on"),cb(5,"um|c=all")]
+                    cb(3,"fm|c=on"),cb(4,"fcm|d=wrong|c=on"),cb(5,"um|c=selected")]
             elif args["offset"] == 6:
                 revisioned = next(
                     x for x in reversed(buttons) if x.startswith("fcm|") and x.endswith("c=on")
@@ -237,9 +242,12 @@ with tempfile.TemporaryDirectory() as root:
             )
             db.execute("UPDATE notice_events SET due=0 WHERE kind='games'")
             db.commit()
+            observed = watcher_observed.astimezone(ZoneInfo("Asia/Yekaterinburg"))
             expected_digest = (
-                "<b>Обновления игр в Steam</b>\nОбнаружены: 2026-12-15 23:14–23:14\n\n"
-                '• <a href="https://store.steampowered.com/news/app/1">Synthetic game</a> — 23:14'
+                f"<b>Обновления игр в Steam</b>\nОбнаружены: {observed:%Y-%m-%d %H:%M}–"
+                f"{observed:%H:%M}\n\n"
+                '• <a href="https://store.steampowered.com/news/app/1">Synthetic game</a>'
+                f" — {observed:%H:%M}"
             )
             until = time.monotonic() + 8
             while time.monotonic() < until:
