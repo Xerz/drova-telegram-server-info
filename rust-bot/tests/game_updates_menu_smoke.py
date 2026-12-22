@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from datetime import UTC, datetime
 
@@ -20,6 +21,8 @@ class FeedHandler(Handler):
             assert self.headers["Authorization"] == "Bearer fixture-watcher"
         if getattr(self.server, "station_products", None) is not None:
             query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            if path == "/accounting/myaccount":
+                self.server.bulk_account_tokens.append(self.headers.get("X-Auth-Token"))
             if path == "/server-manager/servers":
                 assert query.get("user_id") == "test-owner"
                 self.reply([
@@ -32,6 +35,13 @@ class FeedHandler(Handler):
             if path.startswith("/server-manager/serverproduct/list4edit2/"):
                 assert query.get("user_id") == "test-owner"
                 station = path.rsplit("/", 1)[-1]
+                self.server.bulk_station_calls.append(station)
+                if station == getattr(self.server, "renew_station", None):
+                    if self.headers.get("X-Auth-Token") == "synthetic-token":
+                        self.send_error(401)
+                        return
+                if station == getattr(self.server, "slow_station", None):
+                    time.sleep(self.server.slow_seconds)
                 if station == self.server.fail_station:
                     self.send_error(503)
                 else:
@@ -46,6 +56,16 @@ class FeedHandler(Handler):
             self.reply({"events": [], "next_cursor": "fixture:0", "has_more": False})
         else:
             super().do_GET()
+
+    def do_POST(self):
+        if self.path == "/token-verifier/renewProxyToken":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body == {"proxy_token": "synthetic-token"}
+            self.server.renewals += 1
+            time.sleep(getattr(self.server, "renewal_delay", 0))
+            self.reply({"proxyToken": "synthetic-renewed"})
+            return
+        super().do_POST()
 
 
 def labels(view):
@@ -69,6 +89,7 @@ def main():
             "RUST_BOT_REQUIRE_MIGRATED": "0", "RUST_BOT_DB": "data/test.sqlite3",
             "GAME_UPDATES_ENABLED": "true", "STEAM_WATCHER_URL": local,
             "STEAM_WATCHER_TOKEN": "fixture-watcher", "TZ": "Asia/Yekaterinburg",
+            "RUST_PORT_TEST_GAME_SNAPSHOT_MS": "2000",
         }
         child = subprocess.Popen(
             [binary], cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -180,6 +201,9 @@ def main():
                 ],
             }
             server.fail_station = None
+            server.bulk_account_tokens = []
+            server.bulk_station_calls = []
+            server.renewals = 0
             db_path = pathlib.Path(directory) / "data/test.sqlite3"
             with sqlite3.connect(db_path) as db:
                 db.execute(
@@ -229,11 +253,41 @@ def main():
             assert "Не удалось получить полный список игр на станциях" in panel["text"]
             assert snapshot() == (sub, queued)
             server.fail_station = None
+            # The last read is slow after the earlier station found a new game.
+            # A stalled GET must not hold the serial Telegram loop past the
+            # merchant snapshot budget or commit any of the partial selection.
+            server.slow_station = "beta"
+            server.slow_seconds = 4
+            started = time.monotonic()
+            server.bulk_station_calls.clear()
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Не удалось получить полный список игр на станциях" in panel["text"]
+            assert "Повторите попытку" in panel["text"]
+            assert snapshot() == (sub, queued)
+            assert server.bulk_station_calls == ["alpha", "beta"]
+            assert "Бот подключен" in server.command("/start")["text"]
+            assert time.monotonic() - started < 3.5, "slow read blocked next Telegram update"
+            server.slow_station = None
+
+            # A renewal started before the deadline is a mutation. Let its
+            # confirmed response arrive after expiry, persist it, and reject
+            # the snapshot without issuing another read with the old token.
+            panel = server.command("/game_updates")
+            server.renew_station = "alpha"
+            server.renewal_delay = 2.6
+            server.bulk_station_calls.clear()
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Не удалось получить полный список игр на станциях" in panel["text"]
+            assert snapshot() == (sub, queued) and server.renewals == 1
+            assert server.bulk_station_calls == ["alpha"], server.bulk_station_calls
+            server.renew_station = None
             server.station_products["beta"].append({"productId": ids["p3"], "enabled": "true"})
             panel = click(server, panel, "Добавить игры моих станций в выбранные")
             assert "Не удалось получить полный список игр на станциях" in panel["text"]
             assert snapshot() == (sub, queued)
             server.station_products["beta"].pop()
+            assert server.bulk_account_tokens[-1] == "synthetic-renewed"
+            assert server.renewals == 1
             mapping = feed.pop("drova_product_map")
             panel = click(server, panel, "Добавить игры моих станций в выбранные")
             assert "Не удалось получить полный список игр на станциях" in panel["text"]

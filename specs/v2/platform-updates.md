@@ -65,7 +65,11 @@ The game panel sorts saved manual selections first (each group alphabetically), 
 when All or Off is active. "Добавить игры моих станций в выбранные" takes a one-time
 union of supported games explicitly enabled on any merchant-owned station. A complete
 authenticated station/product snapshot and a mapping from the watcher’s current public
-catalog are required; a partial/invalid snapshot does not edit selection. Hidden/offline
+catalog are required; a partial/invalid snapshot does not edit selection. Merchant reads
+(including retry delays and response bodies) share a 30-second deadline. A confirmed
+token renewal already in flight is allowed to finish and is persisted even if the
+deadline expires; no further station reads are started. On failure the panel offers
+a retry without changing selections, cursor or pending notifications. Hidden/offline
 stations and enabled games that are unpublished/unavailable are included. Unknown
 products are not matched by title. The button adds without deleting prior choices or
 switching the mode; manual add/remove works the same way. An explicit mode selection can

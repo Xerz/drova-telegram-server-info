@@ -389,7 +389,7 @@ impl App {
                     }
                     Err(_) => {
                         message = Some(
-                            "Не удалось получить полный список игр на станциях. Выбор не изменён."
+                            "Не удалось получить полный список игр на станциях. Выбор не изменён. Повторите попытку."
                                 .into(),
                         )
                     }
@@ -415,7 +415,8 @@ impl App {
         feed: &GameFeed,
     ) -> Result<std::collections::BTreeSet<String>> {
         use drova_telegram_rust::drova::{id, product_id};
-        use std::{collections::BTreeSet, time::Instant};
+        use std::collections::BTreeSet;
+        use tokio::time::Instant;
         // The watcher maps catalog product UUIDs from the actual registered source
         // identities. Do not infer identity by title or query a private station via
         // the watcher. Missing/stale map is a failed snapshot, not an empty union.
@@ -445,13 +446,17 @@ impl App {
         let token = profile.token.as_deref().context("not connected")?;
         let owner = profile.owner.as_deref().context("missing merchant")?;
         let mut client = self.drova(token);
-        let start = Instant::now();
+        let deadline = Instant::now() + self.game_snapshot_budget;
         let result = async {
-            if client.account().await?.uuid != owner {
+            id(owner)?;
+            let account = client
+                .read_until("/accounting/myaccount", &[], deadline)
+                .await?;
+            if account["uuid"].as_str() != Some(owner) {
                 bail!("merchant identity changed");
             }
             let raw = client
-                .read("/server-manager/servers", &[("user_id", owner)], true)
+                .read_until("/server-manager/servers", &[("user_id", owner)], deadline)
                 .await?;
             let stations = raw.as_array().context("invalid merchant stations")?;
             if stations.len() > 256 {
@@ -460,7 +465,7 @@ impl App {
             let mut seen = BTreeSet::new();
             let mut games = BTreeSet::new();
             for station in stations {
-                if start.elapsed() > Duration::from_secs(30) {
+                if Instant::now() >= deadline {
                     bail!("snapshot timed out");
                 }
                 if station["user_id"].as_str() != Some(owner) {
@@ -477,7 +482,9 @@ impl App {
                     bail!("duplicate station identity");
                 }
                 let path = format!("/server-manager/serverproduct/list4edit2/{station}");
-                let raw = client.read(&path, &[("user_id", owner)], true).await?;
+                let raw = client
+                    .read_until(&path, &[("user_id", owner)], deadline)
+                    .await?;
                 let rows = raw.as_array().context("invalid station products")?;
                 if rows.len() > 16_384 {
                     bail!("too many products");
@@ -501,7 +508,7 @@ impl App {
                     }
                 }
             }
-            if start.elapsed() > Duration::from_secs(30) {
+            if Instant::now() >= deadline {
                 bail!("snapshot timed out");
             }
             Ok(games)
