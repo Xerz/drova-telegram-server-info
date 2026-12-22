@@ -813,8 +813,17 @@ impl App {
             "station_manage" => view::picker(&stations, page, true, false).into(),
             "current" => {
                 let mut lines = Vec::new();
+                // Like /sessions, a persisted profile may be used before /token
+                // has populated the new process's in-memory product catalog.
+                let fetched;
+                let catalog = if self.catalog.is_empty() && !stations.is_empty() {
+                    fetched = Self::products(client).await.unwrap_or_default();
+                    &fetched
+                } else {
+                    &self.catalog
+                };
                 let render_session = view::current_session_renderer(
-                    &self.catalog,
+                    catalog,
                     timezone,
                     chrono::Utc::now().timestamp_millis(),
                 );

@@ -175,7 +175,8 @@
   non-online state badges (plus Trial when applicable). A session shows a bold game
   title, billing and status together, local HH:MM and elapsed time, optional city
   and network organization, and only the masked client ID suffix when present.
-  Never display the raw IP or full client ID in this view.
+  Never display the raw IP or full client ID in this view. Resolve the product title
+  from the same catalog as `/sessions`, including for saved profiles after restart.
 - If the station-management picker was opened from `/current`, picker and station
   panel include a `Back to current status` button.
 - Station picker and game picker both paginate; callbacks may carry a station id or

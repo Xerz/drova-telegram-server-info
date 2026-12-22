@@ -54,6 +54,8 @@ class Harness(http.server.ThreadingHTTPServer):
         self.update_number = 0
         self.message_number = 1000
         self.reject_next_edit = False
+        self.catalog_requests = 0
+        self.catalog_unavailable = False
         self.station_failures = 0
         self.long_dashboard = False
         self.mutations = 0
@@ -128,6 +130,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for i in range(45)
             ])
             return
+        if target.path == "/product-manager/product/listfull2":
+            self.server.catalog_requests += 1
+            if self.server.catalog_unavailable:
+                self.send_error(404)
+                return
         routes = {
             "/accounting/myaccount": {"uuid": "test-owner"},
             "/server-manager/servers": [
@@ -263,7 +270,9 @@ def exercise(server):
     server.rows = server.rows[:2]
     clamped = click(server, second_page, "Обновить")
     assert "стр. 1" in clamped["text"] and "стр. 2" not in clamped["text"]
+    catalog_requests = server.catalog_requests
     dashboard = server.command("/current")
+    assert server.catalog_requests == catalog_requests
     for expected in (
         "1. 🌐 Альфа &amp; &lt;1&gt; · <b>Game &lt;demo&gt;</b>",
         "💳 prepaid ✅ finished · 00:01 · 6 мин",
@@ -437,6 +446,34 @@ def wizard_navigation(server):
     assert "не подключён" in server.command("/feedback_notifications")["text"]
 
 
+def current_after_restart(server):
+    server.rows = fixture_sessions()
+    server.long_dashboard = False
+    dashboard = server.command("/current")
+    sessions = server.command("/sessions")
+    title = "Game &lt;demo&gt;"
+    assert title in sessions["text"], sessions["text"]
+    assert title in dashboard["text"], dashboard["text"]
+    assert "Неизвестная игра" not in dashboard["text"]
+    for view in (
+        click(server, dashboard, "Обновить"),
+        click(server, server.command("/start"), "Текущее состояние станций"),
+    ):
+        assert title in view["text"] and "…ient-0" in view["text"], view["text"]
+        assert "synthetic-client-0" not in view["text"]
+        assert "2001:db8::1" not in view["text"]
+
+    server.catalog_unavailable = True
+    failed = click(server, dashboard, "Обновить")
+    assert "Неизвестная игра" in failed["text"]
+    assert "…ient-0" in failed["text"]
+    assert "synthetic-client-0" not in failed["text"]
+    assert "2001:db8::1" not in failed["text"]
+    server.catalog_unavailable = False
+    recovered = click(server, failed, "Обновить")
+    assert title in recovered["text"], recovered["text"]
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory, Harness() as server:
@@ -453,20 +490,24 @@ def main():
             "RUST_BOT_REQUIRE_MIGRATED": "0", "RUST_BOT_DB": "data/test.sqlite3",
             "GAME_UPDATES_ENABLED": "false", **fixtures,
         }
-        with subprocess.Popen([binary], cwd=directory, env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as child:
-            try:
-                exercise(server)
-            except BaseException:
-                print(f"Fixture calls: {server.calls[-20:]}", file=sys.stderr)
-                raise
-            finally:
-                child.terminate()
-                _, err = child.communicate(timeout=10)
-                server.shutdown()
-                if err:
-                    print(err.decode(errors="replace"), file=sys.stderr)
-                assert child.returncode == 0
+        for scenario in (exercise, current_after_restart):
+            with subprocess.Popen([binary], cwd=directory, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                try:
+                    scenario(server)
+                except BaseException:
+                    print(f"Fixture calls: {server.calls[-20:]}", file=sys.stderr)
+                    raise
+                finally:
+                    child.terminate()
+                    _, err = child.communicate(timeout=10)
+                    if err:
+                        print(err.decode(errors="replace"), file=sys.stderr)
+                    assert child.returncode == 0
+            # Telegram has already consumed the first process's updates.
+            with server.updates_ready:
+                server.updates.clear()
+        server.shutdown()
     print("Offline session cards and navigation smoke passed")
 
 
