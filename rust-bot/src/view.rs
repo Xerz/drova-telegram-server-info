@@ -130,6 +130,28 @@ pub fn title<'a>(s: &'a Session, catalog: &'a Catalog) -> &'a str {
         .or(s.product_id.as_deref())
         .unwrap_or("Игра неизвестна")
 }
+pub fn current_session_label(
+    session: &Session,
+    catalog: &Catalog,
+    timezone: chrono_tz::Tz,
+    now: i64,
+) -> String {
+    let mut label = format!(
+        "<b>{}</b> · {} · {} мин",
+        html(title(session, catalog)),
+        stamp_in(session.created_on, timezone),
+        duration(session, now) / 60
+    );
+    if let Some(client) = session.client_id.as_deref().map(str::trim)
+        && let Some(first) = client.chars().next()
+    {
+        // Always hide at least one character, even for an unusually short ID.
+        let suffix = mask(&client[first.len_utf8()..]);
+        label.push_str(&format!(" · <code>{}</code>", card_field(&suffix, 43)));
+    }
+    label
+}
+
 fn long_session(s: &Session, now: i64) -> bool {
     s.finished_on.unwrap_or(now).saturating_sub(s.created_on) > 300_000
 }

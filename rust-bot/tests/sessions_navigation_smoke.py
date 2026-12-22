@@ -263,7 +263,21 @@ def exercise(server):
     server.rows = server.rows[:2]
     clamped = click(server, second_page, "Обновить")
     assert "стр. 1" in clamped["text"] and "стр. 2" not in clamped["text"]
-    assert "2001:db8::1" not in server.command("/current")["text"]
+    dashboard = server.command("/current")
+    assert "<code>…ient-0</code>" in dashboard["text"]
+    assert "synthetic-client-0" not in dashboard["text"]
+    assert "2001:db8::1" not in dashboard["text"]
+    root = server.command("/start")
+    inline = click(server, root, "Текущее состояние станций")
+    assert "<code>…ient-0</code>" in inline["text"]
+    server.rows[0]["client_id"] = "ш<&"
+    short_id = click(server, dashboard, "Обновить")
+    assert "<code>…&lt;&amp;</code>" in short_id["text"]
+    assert "ш" not in short_id["text"].split("<code>", 1)[1]
+    server.rows[0]["client_id"] = None
+    no_id = click(server, short_id, "Обновить")
+    assert "<code>" not in no_id["text"]
+    server.rows[0]["client_id"] = "synthetic-client-0"
     server.update({"message": {
         "message_id": server.update_number + 1,
         "chat": {"type": "group", "id": OWNER},
