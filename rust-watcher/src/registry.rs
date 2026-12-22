@@ -1,6 +1,6 @@
 //! Registry revision 3, matching the public mappings in steam_watcher/registry.py.
 //! No product is inferred from its title. Metadata endpoints are fixed in the adapters.
-use super::{Object, Product};
+use super::{Object, Product, public_registry};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -43,9 +43,12 @@ pub fn parse_providers(raw: &str) -> Result<BTreeSet<String>> {
     ensure!(
         names
             .iter()
-            .all(|n| n == "steam" || PLATFORMS.contains_key(n)),
+            .all(|n| n == "steam" || n == "public" || PLATFORMS.contains_key(n)),
         "invalid UPDATE_PROVIDERS"
     );
+    if names.contains("public") {
+        public_registry::validate()?;
+    }
     Ok(names)
 }
 
@@ -84,6 +87,9 @@ pub fn supports(object: &Object) -> bool {
             && object.channel == "public"
             && object.coverage == "full";
     }
+    if object.provider == "public" {
+        return public_registry::supports(object);
+    }
     let Some(platform) = PLATFORMS.get(&object.provider) else {
         return false;
     };
@@ -97,7 +103,21 @@ pub fn supports(object: &Object) -> bool {
         })
 }
 
-fn hi3_global(product: &Product) -> bool {
+// Explicit legacy identities are reserved even when their provider is disabled.
+pub(crate) fn legacy_targets() -> impl Iterator<Item = (&'static str, Option<&'static str>, Object)>
+{
+    PLATFORMS.iter().flat_map(|(name, platform)| {
+        platform.objects.iter().map(move |entry| {
+            (
+                platform.account.as_str(),
+                entry.product_id.as_deref(),
+                entry.object(name, platform, "", ""),
+            )
+        })
+    })
+}
+
+pub(crate) fn hi3_global(product: &Product) -> bool {
     let Some(url) = product
         .in_shop_url
         .as_deref()
@@ -207,7 +227,11 @@ pub fn catalog(products: Vec<Product>, enabled: &BTreeSet<String>) -> Catalog {
         }
         objects.extend(games);
     }
-    Catalog { objects, unmapped }
+    let mut catalog = Catalog { objects, unmapped };
+    if enabled.contains("public") {
+        public_registry::extend(&mut catalog, &products, enabled, public_registry::entries());
+    }
+    catalog
 }
 
 #[cfg(test)]

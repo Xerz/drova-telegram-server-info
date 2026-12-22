@@ -5,6 +5,9 @@ mod lifecycle_tests;
 mod metadata;
 #[cfg(test)]
 mod platform_tests;
+pub(crate) mod public_registry;
+#[cfg(test)]
+mod public_source_tests;
 mod registry;
 mod release;
 mod steam;
@@ -272,7 +275,7 @@ fn router(api: Api) -> Router {
         .with_state(api)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Product {
     product_id: String,
@@ -360,19 +363,52 @@ fn next_delay(period: Duration, failures: u32, start: Instant) -> Duration {
         .max(Duration::from_secs(1))
 }
 
+async fn observe_metadata(
+    client: &mut Metadata,
+    object: &Object,
+) -> metadata::Result<metadata::Observation> {
+    if object.coverage != "full" || !registry::supports(object) {
+        return Err("unsupported_app");
+    }
+    match object.provider.as_str() {
+        "public" if !public_registry::polling_enabled(object) => Err("unsupported_app"),
+        "epic" => client.epic().await,
+        "wargaming" | "lesta" | "nte" => xml::observe(client, object).await,
+        _ => adapters::observe(client, object).await,
+    }
+}
+
 async fn metadata_cycle(api: &Api, provider: &str, client: &mut Metadata) -> Result<bool> {
     let name = provider.to_owned();
-    let objects = api.db(move |s| s.provider_objects(&name)).await?;
+    let mut objects = api.db(move |s| s.provider_objects(&name)).await?;
+    ensure!(
+        objects.iter().all(|obj| obj.provider == provider),
+        "inconsistent provider"
+    );
+    // During rollback, the retained catalog can contain a newer activation.
+    // Leave its baseline and error state intact until the catalog refreshes.
+    let had_objects = !objects.is_empty();
+    if provider == "public" {
+        objects.retain(public_registry::polling_enabled);
+    } else {
+        objects.retain_mut(public_registry::retain_current_games);
+    }
+    if objects.is_empty() && (had_objects || provider == "public") {
+        return Ok(true);
+    }
     client.clear();
     let mut error = None;
+    let mut any_success = false;
     for object in objects {
-        let result = match provider {
-            "epic" => client.epic().await,
-            "wargaming" | "lesta" | "nte" => xml::observe(client, &object).await,
-            _ => adapters::observe(client, &object).await,
-        };
+        let result = observe_metadata(client, &object).await;
+        // Unrelated public platforms share a worker. Bound the cache lifetime
+        // to one target and keep healthy sources on the regular schedule.
+        if provider == "public" {
+            client.clear();
+        }
         match result {
             Ok(obs) => {
+                any_success = true;
                 api.db(move |s| s.observe(&object.id, &obs.fingerprint, &obs.version, Utc::now()))
                     .await?
             }
@@ -390,7 +426,7 @@ async fn metadata_cycle(api: &Api, provider: &str, client: &mut Metadata) -> Res
     let name = provider.to_owned();
     api.db(move |s| s.mark_checked(&name, Utc::now(), error))
         .await?;
-    Ok(error.is_none())
+    Ok(error.is_none() || (provider == "public" && any_success))
 }
 
 async fn metadata_worker(api: Api, name: String, mut client: Metadata, period: Duration) {

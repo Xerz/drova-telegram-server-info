@@ -22,7 +22,7 @@ from scripts import rust_release_sandbox as sandbox
 from scripts.rehearsal_fixtures import seeded_pair
 
 IDS = ("sha256:" + "a" * 64, "sha256:" + "b" * 64, "sha256:" + "c" * 64)
-PROVIDERS = "steam,hoyo,wuwa,endfield,battlenet,bsg,epic,wargaming,lesta,nte"
+PROVIDERS = "steam,hoyo,wuwa,endfield,battlenet,bsg,epic,wargaming,lesta,nte,public"
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = {
     IDS[0]: ROOT / "rust-bot/target/debug/drova-telegram-rust",
@@ -241,6 +241,24 @@ def prepared_pair(tmp_path: Path, providers: str) -> Path:
             closing(sqlite3.connect(tmp_path / "watcher")) as dst,
         ):
             src.backup(dst)
+            if "public" in providers.split(","):
+                public = db._registry()["public"]
+                with dst:
+                    for oid, row in public["entries"].items():
+                        payload = dict(
+                            id=oid,
+                            provider="public",
+                            title="Fixture",
+                            channel=row["channel"],
+                            kind=row["kind"],
+                            external_id=row["external_id"],
+                            related_games=row.get("games", []),
+                            linked_objects=sorted(b for a, b in public["edges"] if a == oid),
+                        )
+                        dst.execute(
+                            "INSERT INTO update_objects VALUES(?,'public',1,?)",
+                            (oid, json.dumps(payload)),
+                        )
     db.snapshot(
         tmp_path / "bot", tmp_path / "watcher", tmp_path / "sealed", tmp_path / "pin", providers
     )
