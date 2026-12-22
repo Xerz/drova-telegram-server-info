@@ -212,7 +212,11 @@ class Release(unittest.TestCase):
     def exited(self, child, *, ok):
         out, err = child.communicate(timeout=5)
         self.assertEqual(child.returncode == 0, ok, "unexpected process status")
-        for value in (TOKEN, KEY, "fake-drova-secret", OLD, FRESH, OTHER_TOKEN):
+        private_values = (
+            TOKEN, KEY, "fake-drova-secret", OLD, FRESH, OTHER_TOKEN,
+            AUTH["rejected"]["message"], AUTH["success"]["client_id"],
+        )
+        for value in private_values:
             self.assertNotIn(value.encode(), out + err)
             self.assertTrue(all(value not in text for _, text in self.messages))
 
@@ -391,7 +395,8 @@ class Release(unittest.TestCase):
         self.assertTrue(self.before_renewal != self.during_renewal, "POST not guarded on disk")
         self.assertEqual([chat for chat, _ in self.messages], [CHAT["id"], OTHER["id"]] * 2)
         self.assertIn("Последние", self.messages[-1][1])
-        if renewal == "success":
+        success = renewal in ("success", "legacy")
+        if success:
             self.assertEqual(self.session_reads, [OLD, FRESH, OTHER_TOKEN])
             self.assertEqual(len(self.before_retry), 1)
             self.assertTrue(self.before_retry[0])
@@ -408,7 +413,7 @@ class Release(unittest.TestCase):
         self.batches[5] = [command(5, "/sessions")]
         self.run_batch(6)
         self.assertEqual(self.actions.count("renewProxyToken"), 1)
-        if renewal == "success" and retry_status != 401:
+        if success and retry_status != 401:
             self.assertEqual(self.session_reads, [OLD, FRESH, OTHER_TOKEN, FRESH])
             self.assertTrue(self.stored_token() == self.before_retry[0])
             self.assertIn("Последние", self.messages[-1][1])
@@ -419,6 +424,9 @@ class Release(unittest.TestCase):
 
     def test_renewal_persists_before_only_retry(self):
         self.check_renewal("success")
+
+    def test_legacy_renewal_without_status(self):
+        self.check_renewal("legacy")
 
     def test_failed_retry_keeps_new_credential(self):
         self.check_renewal("success", 503)
@@ -431,6 +439,31 @@ class Release(unittest.TestCase):
 
     def test_forbidden_renewal_affects_only_one_chat(self):
         self.check_renewal(403)
+
+    def test_explicit_rejection_in_http_200_revokes_the_secret(self):
+        self.check_renewal("rejected")
+        # Revocation must replace the in-flight marker containing the old secret.
+        self.assertTrue(self.stored_token() and self.stored_token() != self.during_renewal)
+
+    def test_failed_verification_cannot_install_a_conflicting_token(self):
+        self.check_renewal("conflict")
+        self.assertTrue(self.stored_token() and self.stored_token() != self.during_renewal)
+
+    def test_missing_token_without_a_verdict_stays_ambiguous(self):
+        self.check_renewal("missing")
+        self.assertTrue(self.stored_token() == self.during_renewal)
+
+    def test_unknown_status_blocks_a_conflicting_token(self):
+        self.check_renewal("unknown")
+        self.assertTrue(self.stored_token() == self.during_renewal)
+
+    def test_null_status_is_not_a_legacy_success(self):
+        self.check_renewal("null_status")
+        self.assertTrue(self.stored_token() == self.during_renewal)
+
+    def test_success_without_a_token_stays_ambiguous(self):
+        self.check_renewal("missing_on_success")
+        self.assertTrue(self.stored_token() == self.during_renewal)
 
     def test_unavailable_renewal_affects_only_one_chat(self):
         self.check_renewal(503)

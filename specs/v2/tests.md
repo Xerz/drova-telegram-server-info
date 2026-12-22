@@ -63,6 +63,9 @@ No command handler is considered done without handler tests and renderer tests.
 - Observe committed credentials from another connection before the only retry.
   Cover a subsequent 401, a failed read, an ambiguous refresh across restart,
   a stale credential and a second chat that must remain usable.
+  Exercise HTTP 200 with a failed verification both with and without a
+  conflicting token. Check secret removal, private reconnect instructions,
+  and that neither the provider message nor the token reaches chat or logs.
 - Verify same-owner reconnect and account change with queued feedback and game
   notifications, a suspended channel and a selected station.
 - Telegram HTML fallback.
