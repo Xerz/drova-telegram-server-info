@@ -446,11 +446,8 @@ impl App {
         })
     }
 
-    fn navigation_error(err: &anyhow::Error) -> &'static str {
-        if err
-            .downcast_ref::<Rejected>()
-            .is_some_and(|e| matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
-        {
+    pub(super) fn navigation_error(err: &anyhow::Error) -> &'static str {
+        if needs_token(err) {
             UNAUTHORIZED
         } else {
             view::UNAVAILABLE
@@ -528,6 +525,7 @@ impl App {
             let reply = self.handle_callback(chat, data, true, game_search).await;
             let Out::Text(view) = (match reply {
                 Ok(value) => value,
+                Err(err) if needs_token(&err) => Out::Text(UNAUTHORIZED.into()),
                 // On an unavailable read preserve the previous revision and allow retry.
                 Err(_) if !consumes_action(data) => return Ok(()),
                 Err(err) => return Err(err),
@@ -703,6 +701,7 @@ impl App {
         let rendered = self.navigation_view(chat, screen, &profile).await;
         let (mut output, layout) = match rendered {
             Ok(view) => view,
+            Err(err) if needs_token(&err) => (UNAUTHORIZED.into(), vec![]),
             Err(_) if message.is_some() => return Ok(()),
             Err(err) => (
                 View::from(Self::navigation_error(&err)),
@@ -874,8 +873,8 @@ impl App {
             ));
         };
         let catalog = &self.catalog;
-        let mut client = self.drova(token);
-        let result = async {
+        let mut client = self.drova(token).bind(&self.store, chat, profile)?;
+        async {
             let stations = client.stations(owner).await?;
             match screen {
                 Screen::Main => Ok((
@@ -916,7 +915,7 @@ impl App {
                     let mut rows = vec![vec![("Все станции".into(), Action::Select(None))]];
                     for station in stations.iter().skip(8 * *page).take(8) {
                         rows.push(vec![(
-                            station.name.clone(),
+                            view::station_display_name(station),
                             Action::Select(Some(station.uuid.clone())),
                         )]);
                     }
@@ -1019,7 +1018,12 @@ impl App {
                         .iter()
                         .find(|st| &st.uuid == id)
                         .context("selected station unavailable")?;
-                    let view = Self::management(st);
+                    let timezone = profile
+                        .timezone
+                        .as_deref()
+                        .and_then(|tz| tz.parse().ok())
+                        .unwrap_or_else(view::timezone);
+                    let view = self.management(st, &mut client, owner, timezone).await?;
                     let layout = Self::legacy_layout(&view.rows, &Some(id.clone()));
                     Ok((view, layout))
                 }
@@ -1029,9 +1033,8 @@ impl App {
                 | Screen::Wizard { .. } => unreachable!(),
             }
         }
-        .await;
-        self.save_renewed(chat, token, &client.token)?;
-        result
+        .await
+        .context("could not load navigation view")
     }
     fn station_bound(data: &str) -> bool {
         // Confirm only on the original station. Cancellation (rn) must still

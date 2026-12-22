@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use drova_telegram_rust::{
     drova::{Session, Station},
-    store::{Notice, QueuedNotice, saved_game_selection},
+    store::{Notice, Profile, QueuedNotice, saved_game_selection},
     view::{self, Catalog, View, button, html},
 };
 use reqwest::{Client, StatusCode, redirect};
@@ -433,6 +433,7 @@ impl App {
         let now = Utc::now().timestamp();
         let subscriptions = self.store.enabled_notices()?;
         let mut feedback = std::collections::BTreeMap::new();
+        let mut paused = std::collections::BTreeSet::new();
         for sub in &subscriptions {
             if self.telegram.effects.stop_notices() {
                 return Ok(());
@@ -486,7 +487,33 @@ impl App {
                 }
             } else {
                 if let std::collections::btree_map::Entry::Vacant(e) = feedback.entry(sub.chat) {
-                    e.insert(self.feedback(sub.chat).await.ok());
+                    let Ok(profile) = self.store.profile(sub.chat) else {
+                        paused.insert(sub.chat);
+                        e.insert(None);
+                        continue;
+                    };
+                    let snapshot = self.feedback(sub.chat, &profile).await.ok();
+                    let current = self.store.profile(sub.chat).ok();
+                    if !current
+                        .as_ref()
+                        .is_some_and(|p| p.owner == profile.owner && p.token.is_some())
+                    {
+                        paused.insert(sub.chat);
+                        if profile.token.is_some()
+                            && current
+                                .is_some_and(|p| p.owner == profile.owner && p.token.is_none())
+                        {
+                            // Only on the transition, never to the channel.
+                            let _ = self
+                                .telegram
+                                .send_html(sub.chat, crate::app::UNAUTHORIZED)
+                                .await;
+                            self.telegram.effects.check()?;
+                        }
+                        e.insert(None);
+                        continue;
+                    }
+                    e.insert(snapshot);
                 }
                 let Some(items) = feedback.get(&sub.chat).and_then(Option::as_ref) else {
                     continue;
@@ -496,7 +523,7 @@ impl App {
                     .ingest_feedback(sub.chat, &sub.kind, &messages, now)?;
             }
         }
-        let queue = self.store.outbox(now)?;
+        let queue = self.store.outbox_except_paused(now, &paused)?;
         let mut grouped = std::collections::BTreeMap::new();
         let mut blocked = std::collections::BTreeSet::new();
         for item in queue {
@@ -549,8 +576,9 @@ impl App {
             }
             let timezone = self
                 .store
-                .profile(items[0].chat)?
-                .timezone
+                .profile(items[0].chat)
+                .ok()
+                .and_then(|p| p.timezone)
                 .as_deref()
                 .and_then(|tz| tz.parse().ok())
                 .unwrap_or_else(view::timezone);
@@ -581,11 +609,10 @@ impl App {
         Ok(())
     }
 
-    async fn feedback(&self, chat: i64) -> Result<FeedbackSnapshot> {
-        let p = self.store.profile(chat)?;
+    async fn feedback(&self, chat: i64, p: &Profile) -> Result<FeedbackSnapshot> {
         let token = p.token.as_deref().context("not connected")?;
         let owner = p.owner.as_deref().context("missing owner")?;
-        let mut client = self.drova(token);
+        let mut client = self.drova(token).bind(&self.store, chat, p)?;
         let sessions = client.session_page(owner, None, 1000).await?;
         let mut ids = std::collections::BTreeSet::new();
         if sessions.iter().any(|session| {
@@ -606,7 +633,6 @@ impl App {
         } else {
             Catalog::new()
         };
-        self.save_renewed(chat, token, &client.token)?;
         let timezone = p
             .timezone
             .as_deref()
