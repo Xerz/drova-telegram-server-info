@@ -766,6 +766,48 @@ impl App {
             }
             .into());
         }
+        let timezone = profile
+            .timezone
+            .as_deref()
+            .and_then(|tz| tz.parse().ok())
+            .unwrap_or_else(view::timezone);
+        // Merchant-only accounting reads do not depend on the station API.
+        // Keep them in the authenticated connected wrapper so a token renewal
+        // is saved on both success and failure, as with other reads.
+        match cmd {
+            "account" => {
+                let owner = id(owner)?;
+                let stats = client
+                    .read(
+                        &format!("/accounting/prepaid/prepaid_stats4merchant/{owner}"),
+                        &[],
+                        true,
+                    )
+                    .await?;
+                let deals = client
+                    .read("/accounting/tinkoff/prepaid/getOpenedDeals", &[], true)
+                    .await?;
+                let settlements = client
+                    .read(
+                        &format!("/accounting/prepaid/list4merchant/{owner}"),
+                        &[],
+                        true,
+                    )
+                    .await?;
+                return Ok(account_view::billing(&stats, &deals, &settlements, timezone).into());
+            }
+            "promocodes" => {
+                let data = client
+                    .read(
+                        "/accounting/prepaid/list_unused_promocodes/false",
+                        &[],
+                        true,
+                    )
+                    .await?;
+                return Ok(account_view::unused_promocodes(&data, owner, timezone).into());
+            }
+            _ => {}
+        }
         let stations = client.stations(owner).await?;
         let station = profile
             .station
@@ -784,20 +826,13 @@ impl App {
                     | "disabled"
                     | "current"
                     | "stations"
-                    | "account"
                     | "usage"
-                    | "promocodes"
                     | "promocode"
             )
         {
             return Ok(view::NO_STATION.into());
         }
         let selected = station.map(|s| s.uuid.as_str());
-        let timezone = profile
-            .timezone
-            .as_deref()
-            .and_then(|tz| tz.parse().ok())
-            .unwrap_or_else(view::timezone);
         let open = match cmd {
             "start" => view::start(&stations, selected, profile.limit).into(),
             "station" if args != "all" => view::picker(&stations, page, false, false).into(),
@@ -900,27 +935,6 @@ impl App {
                     out.join("\n\n").into()
                 }
             }
-            "account" => {
-                let owner = id(owner)?;
-                let stats = client
-                    .read(
-                        &format!("/accounting/prepaid/prepaid_stats4merchant/{owner}"),
-                        &[],
-                        true,
-                    )
-                    .await?;
-                let deals = client
-                    .read("/accounting/tinkoff/prepaid/getOpenedDeals", &[], true)
-                    .await?;
-                let settlements = client
-                    .read(
-                        &format!("/accounting/prepaid/list4merchant/{owner}"),
-                        &[],
-                        true,
-                    )
-                    .await?;
-                account_view::billing(&stats, &deals, &settlements, timezone).into()
-            }
             "usage" => {
                 let data = client
                     .read("/accounting/statistics/myserverusageprepared", &[], true)
@@ -933,16 +947,6 @@ impl App {
                     &self.catalog
                 };
                 account_view::usage(&data, &stations, catalog).into()
-            }
-            "promocodes" => {
-                let data = client
-                    .read(
-                        "/accounting/prepaid/list_unused_promocodes/false",
-                        &[],
-                        true,
-                    )
-                    .await?;
-                account_view::unused_promocodes(&data, owner, timezone).into()
             }
             "disabled" => {
                 let mut lines = Vec::new();

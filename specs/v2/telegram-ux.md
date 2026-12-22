@@ -119,6 +119,9 @@
 - Include up to five latest prepaid minute settlements with date, minutes and source
   (`заказ` / `без заказа`).
 - Redacted or unavailable monetary values render as `скрыто`.
+- Balance and unused promo-code reads use the authenticated accounting endpoints
+  without depending on station listing, including when station listing is unavailable.
+  Usage statistics and station operations still require the appropriate station data.
 
 ## Usage Statistics
 

@@ -85,6 +85,10 @@ class Harness(http.server.ThreadingHTTPServer):
         self.catalog_requests = 0
         self.catalog_unavailable = False
         self.station_failures = 0
+        self.station_requests = 0
+        self.account_renew_once = False
+        self.account_tokens = []
+        self.account_renewals = 0
         self.long_dashboard = False
         self.dashboard_stations = None
         self.mutations = 0
@@ -151,6 +155,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ]
             self.reply({"sessions": rows})
             return
+        if target.path == "/server-manager/servers":
+            self.server.station_requests += 1
+        if target.path.startswith("/accounting/") and not target.path.startswith(
+            "/accounting/prepaid/issue_promocodes/"
+        ):
+            self.server.account_tokens.append(self.headers.get("X-Auth-Token"))
+            if self.server.account_renew_once:
+                assert target.path == "/accounting/prepaid/list_unused_promocodes/false"
+                self.server.account_renew_once = False
+                self.send_error(401)
+                return
         if target.path == "/server-manager/servers" and self.server.station_failures:
             self.server.station_failures -= 1
             self.send_error(503)
@@ -216,6 +231,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.calls.append(action)
         args = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         result = True
+        if self.path == "/token-verifier/renewProxyToken":
+            assert args == {"proxy_token": "synthetic-token"}
+            self.server.account_renewals += 1
+            self.reply({"proxyToken": "synthetic-renewed"})
+            return
         if self.path.startswith("/server-manager/") or self.path.startswith("/accounting/"):
             self.server.mutations += 1
             self.reply({})
@@ -630,6 +650,47 @@ def account_menu_parity(server):
     failed = click(server, pending, "Подтвердить")
     assert "не подтверждён" in failed["text"] and "/promocodes" in failed["text"], failed
     assert server.mutations == before + 1
+
+    # The suggested read-only recovery must work even when the station API,
+    # unrelated to accounting, returns 503. Simulate an existing code after
+    # the ambiguous issuance, then exercise command and inline entry.
+    server.promo_rows = [fixture_promo(601)]
+    server.station_failures = 100
+    station_reads = server.station_requests
+    server.account_renew_once = True
+    server.account_tokens.clear()
+    verified = server.command("/promocodes")
+    assert "<code>SYNTHETIC&lt;601&gt;&amp;</code>" in verified["text"], verified
+    assert server.account_tokens == ["synthetic-token", "synthetic-renewed"]
+    assert server.account_renewals == 1
+    panel = server.command("/account_menu")
+    promos = click(server, panel, "Неактивированные промокоды")
+    assert "<code>SYNTHETIC&lt;601&gt;&amp;</code>" in promos["text"]
+    assert server.account_tokens[-1] == "synthetic-renewed"
+    panel = click(server, promos, "Назад")
+    balance = click(server, panel, "Баланс и выплаты")
+    assert "Доступно к продаже: 12 345 мин" in balance["text"]
+    assert "Баланс минут: 1 234.50" in server.command("/account")["text"]
+    assert server.station_requests == station_reads
+    assert server.account_renewals == 1 and server.mutations == before + 1
+    # A station-bound read must still fail closed, not invent data.
+    unavailable = server.command("/current")
+    assert "Drova временно недоступен" in unavailable["text"], unavailable
+    assert server.station_requests == station_reads + 3
+    server.station_failures = 0
+
+    # Malformed station data is likewise irrelevant to the read-only list and
+    # billing; usage still needs station metadata.
+    server.dashboard_stations = {"unexpected": True}
+    station_reads = server.station_requests
+    assert "<code>SYNTHETIC&lt;601&gt;&amp;</code>" in server.command("/promocodes")["text"]
+    assert "Доступно к продаже: 12 345 мин" in server.command("/account")["text"]
+    assert server.station_requests == station_reads
+    assert "Drova временно недоступен" in server.command("/usage")["text"]
+    assert server.station_requests == station_reads + 1
+    assert server.mutations == before + 1
+    server.dashboard_stations = None
+
     server.issued_promo = [fixture_promo(601)]
     pending = server.command("/promocode 60")
     issued = click(server, pending, "Подтвердить")
