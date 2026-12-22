@@ -455,8 +455,9 @@ def current_after_restart(server):
     assert title in sessions["text"], sessions["text"]
     assert title in dashboard["text"], dashboard["text"]
     assert "Неизвестная игра" not in dashboard["text"]
+    dashboard = click(server, dashboard, "Обновить")
     for view in (
-        click(server, dashboard, "Обновить"),
+        dashboard,
         click(server, server.command("/start"), "Текущее состояние станций"),
     ):
         assert title in view["text"] and "…ient-0" in view["text"], view["text"]
