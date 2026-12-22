@@ -101,6 +101,9 @@
   state, latest game, latest session city and ASN provider organization when known, start time
   and duration.
 - Current dashboard must not display raw client IP addresses.
+- When the latest session has a client ID, show only an escaped, monospace suffix
+  of up to six characters with a leading ellipsis. Never show the entire ID, even
+  when it has six or fewer characters. Omit the field for a missing ID.
 - Empty station sessions render `нет сессий`.
 - API failure for one station renders `ошибка загрузки`, not a full command failure.
 - Buttons:

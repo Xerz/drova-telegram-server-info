@@ -818,12 +818,12 @@ impl App {
                     let last = match client.session_page(owner, Some(&s.uuid), 1).await {
                         Ok(list) => list
                             .first()
-                            .map(|r| {
-                                format!(
-                                    "<b>{}</b> · {} · {} мин",
-                                    html(view::title(r, &self.catalog)),
-                                    view::stamp_in(r.created_on, timezone),
-                                    view::duration(r, chrono::Utc::now().timestamp_millis()) / 60
+                            .map(|session| {
+                                view::current_session_label(
+                                    session,
+                                    &self.catalog,
+                                    timezone,
+                                    chrono::Utc::now().timestamp_millis(),
                                 )
                             })
                             .unwrap_or_else(|| "нет сессий".into()),
