@@ -39,8 +39,15 @@ pub struct Station {
     pub allow_desktop: Option<bool>,
     pub disable_updates: Option<bool>,
     pub city_name: Option<String>,
+    #[serde(default, deserialize_with = "optional_coordinate")]
+    pub latitude: Option<f64>,
+    #[serde(default, deserialize_with = "optional_coordinate")]
+    pub longitude: Option<f64>,
     #[serde(default)]
     pub groups_list: Vec<String>,
+}
+fn optional_coordinate<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(Value::deserialize(d)?.as_f64().filter(|v| v.is_finite()))
 }
 #[derive(Deserialize)]
 pub struct Account {

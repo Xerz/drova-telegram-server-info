@@ -142,6 +142,14 @@
   issuance and point to /promocodes before retrying. Never replay a write.
 - Invalid minutes render a user-safe validation error and do not call Drova.
 
+## Station diagnostics
+
+- `/stations` and `/stationsInfo` show the station title and visibility/state badges,
+  city, grouped external/internal endpoints including port, optional GeoIP city/provider
+  and approximate distance when both coordinates are valid. Explicit routability
+  takes priority over RFC1918 fallback. Invalid IP is labelled unknown. Do not fetch
+  GeoIP when not configured.
+
 ## Game Management
 
 - Game management uses `/games` as the primary human-facing command.

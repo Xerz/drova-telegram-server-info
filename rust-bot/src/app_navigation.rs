@@ -235,6 +235,33 @@ fn consumes_action(data: &str) -> bool {
     )
 }
 
+// Only successful settings panels have the corresponding explicit controls.
+// Error replies must stay visible and must not be reinterpreted as a successful read.
+fn feedback_read(cmd: &str, view: &View) -> Option<Screen> {
+    let (route, controls): (&str, &[&str]) = match cmd {
+        "feedback_notifications" | "feedback_personal_mode" | "fm" => {
+            ("feedback_notifications", &["fm", "fc"])
+        }
+        "feedback_channel"
+        | "feedback_channel_mode"
+        | "feedback_disconnect"
+        | "fc"
+        | "fcr"
+        | "fcm"
+        | "fcd" => ("feedback_channel", &["fcm", "fcd", "fcb"]),
+        _ => return None,
+    };
+    view.rows
+        .iter()
+        .flatten()
+        .any(|(_, data)| {
+            data.split('|')
+                .next()
+                .is_some_and(|act| controls.contains(&act))
+        })
+        .then(|| Screen::Read(route, String::new()))
+}
+
 fn transition(screens: &[Screen], action: &Action) -> Option<(Vec<Screen>, Selection)> {
     let mut next = screens.to_vec();
     let mut selection = None;
@@ -405,7 +432,7 @@ impl App {
                 page: 0,
                 rendered: None,
             }),
-            "feedback_notifications" => screens.push(read("feedback_notifications", args)),
+            "feedback_notifications" => screens.push(read("feedback_notifications", "")),
             "game_mode" | "game_add" | "game_remove" => {
                 screens.push(self.preview_screen(chat, cmd, args).await?);
             }
@@ -439,6 +466,9 @@ impl App {
             Ok(_) => return Err(anyhow::anyhow!("expected inline preview")),
             Err(error) => Self::navigation_error(&error).into(),
         };
+        if let Some(screen) = feedback_read(cmd, &view) {
+            return Ok(screen);
+        }
         Ok(Screen::Cached {
             text: view.text,
             rows: view.rows,
@@ -508,8 +538,8 @@ impl App {
             {
                 return Ok(());
             }
-            // Consume the exact action before invoking the legacy handler. Back only
-            // restores a snapshot and cannot repeat a mutation or a confirmation.
+            // Consume the exact action before invoking the legacy handler. Back
+            // renders the parent without repeating a mutation or a confirmation.
             if consumes_action(data)
                 && let Some(active) = self.nav.get_mut(&(chat, msg))
             {
@@ -544,15 +574,32 @@ impl App {
                     .render_navigation(chat, Some(msg), frame.owner, screens, None)
                     .await;
             }
+            let act = data.split('|').next().unwrap_or_default();
             if matches!(screens.last(), Some(Screen::Wizard { .. }))
                 && !self.channel_drafts.contains_key(&chat)
             {
                 screens.pop();
+                // Confirm/cancel returns the personal panel from the legacy handler.
+                // Return to the live channel parent only on success. A stale/denied
+                // reply must remain visible, even if its wizard has disappeared.
+                if feedback_read("feedback_notifications", &view).is_some() {
+                    return self
+                        .render_navigation(chat, Some(msg), frame.owner, screens, None)
+                        .await;
+                }
+            }
+            if let Some(screen) = feedback_read(act, &view) {
+                if *replace {
+                    screens.pop();
+                }
+                screens.push(screen);
                 return self
                     .render_navigation(chat, Some(msg), frame.owner, screens, None)
                     .await;
             }
-            if *replace {
+            // A rejected feedback mutation shows its reply over the live panel.
+            // Back then reloads it without executing the rejected action again.
+            if *replace && !matches!(act, "fm" | "fcm" | "fcd") {
                 screens.pop();
             }
             screens.push(Screen::Cached {
@@ -1064,6 +1111,12 @@ impl App {
                             ("Назад", false) => return None,
                             _ => label.clone(),
                         };
+                        if data == "fc" {
+                            return Some((
+                                label,
+                                Action::Open(Screen::Read("feedback_channel", String::new())),
+                            ));
+                        }
                         let replace = pagination
                             || matches!(
                                 act,

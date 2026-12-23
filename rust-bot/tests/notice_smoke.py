@@ -143,48 +143,48 @@ class Stub(http.server.BaseHTTPRequestHandler):
             if args["offset"] == 0:
                 result = [message(1,"/token " + AUTH["initial"]),
                     message(2,f"/feedback_channel {CHANNEL}"),
-                    cb(3,"fm|c=on"),cb(4,"fcm|d=wrong|c=on"),cb(5,"um|c=selected")]
-            elif args["offset"] == 6:
+                    cb(3,"fm|c=on"),cb(4,"fcm|d=wrong|c=on"),cb(5,"um|c=selected"),cb(6,"fc")]
+            elif args["offset"] == 7:
                 revisioned = next(
                     x for x in reversed(buttons) if x.startswith("fcm|") and x.endswith("c=on")
                 )
-                result = [cb(6,revisioned),cb(7,"fm|c=unexpected"),cb(8,"ua|g=1")]
-            elif args["offset"] == 9 and request_membership.is_set():
-                result = [membership(9, False), membership(10, True)]
-            elif args["offset"] == 11 and request_wizard.is_set():
-                result = [cb(11, "fcb")]
-            elif args["offset"] == 12:
+                result = [cb(7,revisioned),cb(8,"fm|c=unexpected"),cb(9,"ua|g=1")]
+            elif args["offset"] == 10 and request_membership.is_set():
+                result = [membership(10, False), membership(11, True)]
+            elif args["offset"] == 12 and request_wizard.is_set():
+                result = [cb(12, "fcb")]
+            elif args["offset"] == 13:
                 requested = picker_ids[-1]
                 result = [
                     channel_input(
-                        12, chat_shared={"request_id": requested ^ 1, "chat_id": CHANNEL}
+                        13, chat_shared={"request_id": requested ^ 1, "chat_id": CHANNEL}
                     ),
                     channel_input(
-                        13, actor=101, chat_shared={"request_id": requested, "chat_id": CHANNEL}
+                        14, actor=101, chat_shared={"request_id": requested, "chat_id": CHANNEL}
                     ),
-                    channel_input(14, forward_origin={"type": "channel", "chat": {"id": CHANNEL}}),
+                    channel_input(15, forward_origin={"type": "channel", "chat": {"id": CHANNEL}}),
                 ]
-            elif args["offset"] == 15:
-                assert len(preview_nonces) == 1, preview_nonces
-                result = [cb(15, "fcb")]
             elif args["offset"] == 16:
+                assert len(preview_nonces) == 1, preview_nonces
+                result = [cb(16, "fcb")]
+            elif args["offset"] == 17:
                 assert len(picker_ids) == 2 and picker_ids[0] != picker_ids[1]
                 result = [
-                    channel_input(16, chat_shared={"request_id": picker_ids[1], "chat_id": CHANNEL})
+                    channel_input(17, chat_shared={"request_id": picker_ids[1], "chat_id": CHANNEL})
                 ]
-            elif args["offset"] == 17:
-                assert len(preview_nonces) == 2 and preview_nonces[0] != preview_nonces[1]
-                result = [cb(17, preview_nonces[0])]
             elif args["offset"] == 18:
+                assert len(preview_nonces) == 2 and preview_nonces[0] != preview_nonces[1]
+                result = [cb(18, preview_nonces[0])]
+            elif args["offset"] == 19:
                 wizard_swap_checked.set()
-                result = [cb(18, preview_nonces[1])] if allow_wizard_confirm.is_set() else []
+                result = [cb(19, preview_nonces[1])] if allow_wizard_confirm.is_set() else []
                 if not result:
                     time.sleep(.025)
             else:
                 time.sleep(.15)
-                if args["offset"] == 11:
+                if args["offset"] == 12:
                     membership_processed.set()
-                if args["offset"] == 19:
+                if args["offset"] == 20:
                     wizard_confirmed.set()
                 result = []
                 if polls>=3 and watcher_polls>=3:
@@ -328,6 +328,10 @@ with tempfile.TemporaryDirectory() as root:
                 assert '<a href="https://drova.io/stations/station">' in parts[0]
                 assert "Эта станция:" in parts[0]
             assert any("Состояние уже изменилось" in body for _,body in events)
+            assert any("Канал: Synthetic &lt;channel&gt;" in body and "Все ваши станции:" in body
+                       for _, body in events)
+            assert any("<b>Канал отзывов</b>" in body and "Все наши станции:" in body
+                       for _, body in events)
             db=sqlite3.connect(db_path)
             jobs = db.execute(
                 "select event_key,body,due from notice_events where kind='games'"

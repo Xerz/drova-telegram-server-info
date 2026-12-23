@@ -220,68 +220,95 @@ impl App {
                 }
                 let personal_on = enabled(personal.as_ref());
                 let channel_on = enabled(channel.as_ref());
-                let text = format!(
-                    "Уведомления об отзывах\n\nПример: ⭐⭐⭐⭐☆\nХорошая сессия\n\nЛичка: {}.\nКанал: {}.\nПервые накопленные отзывы не отправляются.",
-                    if personal
-                        .as_ref()
-                        .is_some_and(|n| n.suspended && n.mode != "off")
-                    {
-                        "приостановлено"
-                    } else if personal_on {
-                        "включено"
-                    } else {
-                        "выключено"
-                    },
-                    channel
-                        .as_ref()
-                        .map(|n| {
-                            if n.suspended && n.mode != "off" {
-                                "приостановлено"
-                            } else if channel_on {
-                                "включено"
-                            } else {
-                                "выключено"
-                            }
-                        })
-                        .unwrap_or("не подключён")
-                );
-                let mut rows = vec![vec![button(
-                    if personal_on {
-                        "Выключить в личке"
-                    } else {
-                        "Включить в личке"
-                    },
-                    if personal_on { "fm|c=off" } else { "fm|c=on" },
-                )]];
-                if let Some(revision) = channel.as_ref().and_then(|dest| dest.revision.as_deref()) {
-                    rows.push(vec![
-                        button(
-                            if channel_on {
-                                "Выключить в канале"
-                            } else {
-                                "Включить в канале"
-                            },
-                            format!(
-                                "fcm|d={revision}|c={}",
-                                if channel_on { "off" } else { "on" }
-                            ),
-                        ),
-                        button("Отключить канал", format!("fcd|d={revision}")),
-                    ]);
-                    rows.push(vec![button("Сменить канал", "fcb")]);
+                let title = if let Some(dest) = channel.as_ref() {
+                    self.checked_channel(chat, dest.target)
+                        .await
+                        .map(|name| html(&label(&name, 255)))
+                        .unwrap_or_else(|| "Подключённый канал (название недоступно)".into())
                 } else {
-                    rows.push(vec![button("Подключить канал", "fcb")]);
-                }
-                Ok(View {
-                    text: if cmd == "feedback_channel" && args.is_empty() {
+                    "не подключён".into()
+                };
+                let state = |notice: Option<&Notice>| {
+                    if notice.is_some_and(|n| n.mode != "off" && n.suspended) {
+                        "приостановлены"
+                    } else if enabled(notice) {
+                        "включены"
+                    } else {
+                        "выключены"
+                    }
+                };
+                let recovery = |notice: Option<&Notice>| {
+                    if notice.is_some_and(|n| n.mode != "off" && n.suspended) {
+                        "\nПроверьте токен и права доставки, затем нажмите «Включить»."
+                    } else {
+                        ""
+                    }
+                };
+                let channel_screen = matches!(
+                    cmd,
+                    "feedback_channel" | "feedback_channel_mode" | "feedback_disconnect"
+                );
+                if channel_screen {
+                    let mut rows = Vec::new();
+                    let status = if let Some(revision) =
+                        channel.as_ref().and_then(|dest| dest.revision.as_deref())
+                    {
+                        rows.push(vec![
+                            button(
+                                if channel_on {
+                                    "Выключить в канале"
+                                } else {
+                                    "Включить в канале"
+                                },
+                                format!(
+                                    "fcm|d={revision}|c={}",
+                                    if channel_on { "off" } else { "on" }
+                                ),
+                            ),
+                            button("Отключить канал", format!("fcd|d={revision}")),
+                        ]);
+                        rows.push(vec![button("Сменить канал", "fcb")]);
                         format!(
-                            "{text}\n\nДобавьте бота администратором и отправьте /feedback_channel с ID канала."
+                            "{title}\nСейчас: {}{}",
+                            state(channel.as_ref()),
+                            recovery(channel.as_ref())
                         )
                     } else {
-                        text
-                    },
-                    rows,
-                })
+                        rows.push(vec![button("Подключить канал", "fcb")]);
+                        "Канал не подключён.".into()
+                    };
+                    Ok(View {
+                        text: format!(
+                            "<b>Канал отзывов</b>\n{status}\n\nВсе новые отзывы о наших станциях публикуются автоматически.\nРеакции можно включить в настройках канала.\n\n{}\n\nПервые накопленные отзывы не отправляются.",
+                            feedback_example(true)
+                        ),
+                        rows,
+                    })
+                } else {
+                    let channel_state = channel
+                        .as_ref()
+                        .map(|n| format!(" · {}", state(Some(n))))
+                        .unwrap_or_default();
+                    Ok(View {
+                        text: format!(
+                            "<b>Уведомления об отзывах</b>\nСейчас: {}\n\nНовые оценки и комментарии после сессий на всех ваших станциях.{}\n\nКанал: {title}{channel_state}\n\n{}\n\nПервые накопленные отзывы не отправляются.",
+                            state(personal.as_ref()),
+                            recovery(personal.as_ref()),
+                            feedback_example(false)
+                        ),
+                        rows: vec![
+                            vec![button(
+                                if personal_on {
+                                    "Выключить в личке"
+                                } else {
+                                    "Включить в личке"
+                                },
+                                if personal_on { "fm|c=off" } else { "fm|c=on" },
+                            )],
+                            vec![button("Канал отзывов", "fc")],
+                        ],
+                    })
+                }
             }
             "game_updates" | "game_mode" | "game_add" | "game_remove" => {
                 self.game_notice_command(
@@ -1210,6 +1237,45 @@ struct FeedbackSnapshot {
     stations: Vec<Station>,
     products: Catalog,
     timezone: chrono_tz::Tz,
+}
+
+pub(crate) fn feedback_example(channel: bool) -> String {
+    let finish = 1767297600000i64;
+    let session = Session {
+        uuid: "demo".into(),
+        server_id: "demo".into(),
+        merchant_id: Some("demo".into()),
+        product_id: Some("demo".into()),
+        client_id: Some("demo-123456".into()),
+        creator_ip: None,
+        created_on: finish - 3600000,
+        finished_on: Some(finish),
+        billing_type: Some("subscription".into()),
+        status: Some("finished".into()),
+        score_text: Some("Спасибо за игру!".into()),
+        score: Some(3),
+    };
+    let snapshot = FeedbackSnapshot {
+        sessions: vec![session.clone()],
+        stations: vec![Station {
+            uuid: "demo".into(),
+            name: "Станция 1".into(),
+            status: "BUSY".into(),
+            published: Some(true),
+            allow_desktop: None,
+            disable_updates: None,
+            city_name: None,
+            latitude: None,
+            longitude: None,
+            groups_list: vec![],
+        }],
+        products: Catalog::from([("demo".into(), "Игра".into())]),
+        timezone: chrono_tz::Asia::Yekaterinburg,
+    };
+    format!(
+        "<b>Демонстрационный пример · вымышленные данные</b>\n\n{}",
+        snapshot.render(&session, finish, channel).join("\n")
+    )
 }
 
 fn is_review(session: &Session) -> bool {

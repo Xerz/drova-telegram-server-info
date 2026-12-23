@@ -43,7 +43,10 @@ def test_geoip_fixture_real_mmdb_lookup(tmp_path: Path, mode: int) -> None:
         assert city.metadata().database_type == "GeoLite2-City"
         assert asn.metadata().database_type == "GeoLite2-ASN"
         for addr in ("192.0.2.1", "2001:db8::1"):
-            assert city.get(addr) == {"city": {"names": {"en": "Test City", "ru": "Тестоград"}}}
+            assert city.get(addr) == {
+                "city": {"names": {"en": "Test City", "ru": "Тестоград"}},
+                "location": {"latitude": 0.0, "longitude": 1.0},
+            }
             assert asn.get(addr) == {
                 "autonomous_system_number": 64496,
                 "autonomous_system_organization": "Пример <Сеть>",
@@ -68,6 +71,9 @@ def test_synthetic_databases_match_renderer_inputs(tmp_path: Path) -> None:
             value = reader.lookup_ip(address)
             assert value is not None
             assert (value.city, value.provider) == expected
+            assert (value.latitude, value.longitude) == (
+                (0.0, 1.0) if expected[0] is not None else (None, None)
+            )
         assert reader.lookup_ip("192.0.2.2") is None
     finally:
         reader.close()
