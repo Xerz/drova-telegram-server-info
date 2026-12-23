@@ -1,0 +1,143 @@
+{
+  "games": [
+    {
+      "id": "steam:13",
+      "title": "Demo 13",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:12",
+      "title": "Demo 12",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:11",
+      "title": "Demo 11",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:10",
+      "title": "Demo 10",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:9",
+      "title": "Demo 09",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:8",
+      "title": "Demo 08",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:7",
+      "title": "Demo 07",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:6",
+      "title": "Demo 06",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:5",
+      "title": "Demo 05",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:4",
+      "title": "Demo 04",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:3",
+      "title": "Demo 03",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "steam:2",
+      "title": "Demo 02",
+      "provider": "steam",
+      "buildid": null,
+      "error_code": "missing"
+    },
+    {
+      "id": "steam:1",
+      "title": "Demo 01",
+      "provider": "steam",
+      "buildid": "100",
+      "error_code": null
+    },
+    {
+      "id": "hoyo:test",
+      "title": "A <Resources>",
+      "provider": "hoyo",
+      "coverage": "resources_only",
+      "buildid": "123"
+    },
+    {
+      "id": "bsg:test",
+      "title": "B Launcher only",
+      "provider": "bsg",
+      "coverage": "launcher_only"
+    },
+    {
+      "id": "nte:test",
+      "title": "C Experimental",
+      "provider": "nte",
+      "buildid": "1",
+      "error_code": "unavailable"
+    }
+  ],
+  "providers": {
+    "steam": {
+      "covered": 12,
+      "total": 13,
+      "unmapped": 2,
+      "checked_at": "2025-01-02T18:45:00Z"
+    },
+    "hoyo": {
+      "covered": 1,
+      "total": 2,
+      "unmapped": 1,
+      "checked_at": "2025-01-02T18:50:00Z",
+      "error_code": "upstream_unavailable"
+    },
+    "bsg": {
+      "covered": 1,
+      "total": 1,
+      "unmapped": 0
+    },
+    "nte": {
+      "covered": 0,
+      "total": 1,
+      "unmapped": 0,
+      "checked_at": "2025-01-02T19:00:00Z"
+    }
+  },
+  "catalog_updated_at": "2025-01-02T18:30:00Z",
+  "checked_at": "2025-01-02T19:00:00Z"
+}

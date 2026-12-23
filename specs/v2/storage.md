@@ -59,6 +59,12 @@ Schema is managed by migrations.
 
 ## Token Security
 
+Reconnecting the same verified owner preserves the selected station, preferences,
+channel binding, subscriptions, baselines, cursors and pending deliveries.
+Replacing the owner or logging out clears account-specific state. Reconnecting
+must not undo a suspension due to lost channel permissions. Keep the owner
+identity during an authorization suspension so reauthorization can be matched.
+
 Feedback subscription, seen-session and delivery-part tables share the bot's migration
 history. Atomicity, credential guards and lifecycle cleanup: `feedback-notifications.md`.
 

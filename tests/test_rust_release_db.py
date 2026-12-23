@@ -325,6 +325,33 @@ def test_reject_invalid_legacy_digest(pair: Path, identifier: str) -> None:
         seal(pair)
 
 
+@pytest.mark.parametrize("mode", ["off", "all", "all_supported", "selected"])
+def test_manual_game_choices_survive_existing_release_contract(pair: Path, mode: str) -> None:
+    policy = {
+        "mode": mode,
+        "enabled_since": 10.0,
+        "selected": {"steam:730": 15.0, "hoyo:genshin-global": 20.0},
+        "suspended": False,
+    }
+    # This is the existing policy shape now used for the manual union, not
+    # a new database schema or unrecognised mode.
+    encoded = "selected:hoyo:genshin-global,steam:730" if mode == "selected" else mode
+    execute(
+        pair / "bot",
+        "UPDATE notice_subscriptions SET mode=?,game_policy=? WHERE chat_id=88 AND kind='games'",
+        encoded,
+        json.dumps(policy),
+    )
+    out = prepare(pair)
+    db.compare(out, PROVIDERS)
+    with closing(sqlite3.connect(out / db.BOT)) as con:
+        saved = con.execute(
+            "SELECT mode,cursor,game_policy FROM notice_subscriptions WHERE kind='games'"
+        ).fetchall()
+    assert any(value == encoded and cursor.endswith(":42") and json.loads(raw) == policy
+               for value, cursor, raw in saved)
+
+
 def test_legacy_digest_does_not_replace_game_cursor(pair: Path) -> None:
     execute(
         pair / "bot",

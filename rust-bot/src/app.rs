@@ -2,12 +2,12 @@ use crate::{notices::Watcher, telegram::Telegram};
 use anyhow::{Context, Result};
 use drova_telegram_rust::{
     command,
-    drova::{Drova, Rejected, Station, id},
+    drova::{Drova, Station, id, needs_token},
     export,
     store::{Profile, Store},
     view::{self, Catalog, View, button, html},
 };
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ pub fn commands() -> Vec<Value> {
 const EXPIRED: &str = "Подтверждение устарело. Сначала отправьте команду управления заново.";
 const STALE: &str = "Состояние уже изменилось. Обновите команду управления.";
 const MISSING: &str = "Команда не найдена. Используйте /help.";
-const UNAUTHORIZED: &str = "Токен недействителен. Подключите новый через /token.";
+pub(crate) const UNAUTHORIZED: &str = "Не удалось подтвердить доступ к Drova. Подключите аккаунт заново командой /token &lt;proxy_token&gt;.";
 
 fn feedback_mode(values: &BTreeMap<&str, &str>) -> Option<&'static str> {
     match (values.get("c"), values.get("m")) {
@@ -223,7 +223,7 @@ impl App {
             if edit.is_some_and(|id| self.nav.contains_key(&(chat, id))) {
                 return Ok(());
             }
-            self.handle_callback(chat, data, false).await
+            self.handle_callback(chat, data, false, None).await
         } else {
             if message["from"]["id"].as_i64() != Some(chat) {
                 return Ok(());
@@ -263,16 +263,7 @@ impl App {
                 None => Ok("Я понимаю только команды. Используйте /help.".into()),
             }
         };
-        let output = reply.unwrap_or_else(|err| {
-            if err
-                .downcast_ref::<Rejected>()
-                .is_some_and(|e| matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
-            {
-                UNAUTHORIZED.into()
-            } else {
-                view::UNAVAILABLE.into()
-            }
-        });
+        let output = reply.unwrap_or_else(|err| Self::navigation_error(&err).into());
         self.deliver(chat, edit, output).await
     }
 
@@ -288,7 +279,13 @@ impl App {
             }
         }
     }
-    async fn handle_callback(&mut self, chat: i64, data: &str, scoped: bool) -> Result<Out> {
+    async fn handle_callback(
+        &mut self,
+        chat: i64,
+        data: &str,
+        scoped: bool,
+        game_search: Option<&str>,
+    ) -> Result<Out> {
         if data.is_empty() || data.len() > 64 {
             return Ok(EXPIRED.into());
         }
@@ -446,6 +443,17 @@ impl App {
             }
             _ => return Ok(EXPIRED.into()),
         };
+        if let Some(search) = game_search
+            && matches!(
+                cmd,
+                "game_updates" | "game_mode" | "game_add" | "game_remove"
+            )
+        {
+            return Ok(self
+                .game_notice_command(chat, cmd, arg, search, page)
+                .await?
+                .into());
+        }
         self.handle(chat, cmd, arg, page).await
     }
     fn valid_channel_draft(&self, chat: i64) -> Result<Option<&ChannelDraft>> {
@@ -618,19 +626,7 @@ impl App {
     }
 
     pub(crate) fn drova(&self, token: &str) -> Drova<'_> {
-        Drova {
-            base: &self.base,
-            http: &self.http,
-            token: token.to_owned(),
-            effects: self.telegram.effects.clone(),
-        }
-    }
-    pub(crate) fn save_renewed(&self, chat: i64, old: &str, current: &str) -> Result<()> {
-        if old != current {
-            self.store.renew(chat, old, current)?;
-        }
-        self.telegram.effects.renewing(false);
-        Ok(())
+        Drova::new(&self.base, &self.http, token, self.telegram.effects.clone())
     }
     pub(crate) async fn products(client: &mut Drova<'_>) -> Result<Catalog> {
         let products = client
@@ -697,17 +693,24 @@ impl App {
                 if args.is_empty() {
                     return Ok(UNAUTHORIZED.into());
                 }
+                let previous = self.store.profile(chat)?;
                 let mut client = self.drova(args);
+                if previous.token.as_deref() == Some(args) {
+                    // Re-entering the current token must also guard a lost renewal.
+                    client = client.bind(&self.store, chat, &previous)?;
+                }
                 let owner = client.account().await?.uuid;
                 let catalog = Self::products(&mut client).await?;
                 let stations = client.stations(&owner).await?;
                 self.store.connect(chat, &owner, &client.token)?;
-                self.telegram.effects.renewing(false);
                 self.catalog = catalog;
                 self.pending.retain(|_, p| p.chat != chat);
                 self.channel_drafts.remove(&chat);
                 self.nav.retain(|&(owner_chat, _), _| owner_chat != chat);
-                return Ok(view::start(&stations, None, self.store.profile(chat)?.limit).into());
+                let connected = self.store.profile(chat)?;
+                return Ok(
+                    view::start(&stations, connected.station.as_deref(), connected.limit).into(),
+                );
             }
             _ => {}
         }
@@ -723,7 +726,7 @@ impl App {
             }
             .into());
         };
-        let mut client = self.drova(token);
+        let mut client = self.drova(token).bind(&self.store, chat, &profile)?;
         let mut pending = None;
         let output = self
             .connected(
@@ -737,7 +740,6 @@ impl App {
                 &mut pending,
             )
             .await;
-        self.save_renewed(chat, token, &client.token)?;
         drop(client);
         if let Some((op, label)) = pending {
             return Ok(self.preview(chat, owner.to_string(), op, label).into());
@@ -772,8 +774,8 @@ impl App {
             .and_then(|tz| tz.parse().ok())
             .unwrap_or_else(view::timezone);
         // Merchant-only accounting reads do not depend on the station API.
-        // Keep them in the authenticated connected wrapper so a token renewal
-        // is saved on both success and failure, as with other reads.
+        // Keep them in the bound authenticated client, which persists a verified
+        // renewal before retrying and revokes rejected credentials.
         match cmd {
             "account" => {
                 let owner = id(owner)?;
@@ -846,7 +848,7 @@ impl App {
                 };
                 self.store.select(chat, Some(&st.uuid))?;
                 if cmd == "manage" {
-                    Self::management(st).into()
+                    self.management(st, client, owner, timezone).await?.into()
                 } else {
                     format!("Станция выбрана: {}", html(&st.name)).into()
                 }
@@ -871,11 +873,7 @@ impl App {
                 for (i, s) in stations.iter().enumerate() {
                     let line = match client.session_page(owner, Some(&s.uuid), 1).await {
                         Ok(list) => render_row(i + 1, s, list.first(), false),
-                        Err(e)
-                            if e.downcast_ref::<Rejected>().is_some_and(|e| {
-                                matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                            }) =>
-                        {
+                        Err(e) if needs_token(&e) => {
                             return Err(e);
                         }
                         Err(_) => render_row(i + 1, s, None, true),
@@ -1028,6 +1026,40 @@ impl App {
                     return Ok(view::NO_SCOPE.into());
                 };
                 let path = format!("/server-manager/serverproduct/list4edit2/{}", st.uuid);
+                if cmd == "game" {
+                    let product = id(args)?;
+                    let game = client.read(&format!("{path}/{product}"), &[], true).await?;
+                    if Self::product_id(&game) != Some(product) {
+                        return Ok("Игра не найдена.".into());
+                    }
+                    let mut rows = Vec::new();
+                    if let Some(enabled) = Self::enabled(&game).filter(|_| product.len() <= 58) {
+                        rows.push(vec![button(
+                            if enabled {
+                                "Скрыть на станции"
+                            } else {
+                                "Открыть на станции"
+                            },
+                            format!("{}|g={product}", if enabled { "gh" } else { "gw" }),
+                        )]);
+                    }
+                    if product.len() <= 58 {
+                        rows.push(vec![button(
+                            "Скрыть на всех станциях",
+                            format!("gt|g={product}"),
+                        )]);
+                    }
+                    return Ok(View {
+                        text: view::station_game_detail(
+                            st,
+                            product,
+                            &game,
+                            Self::product_name(&game),
+                        ),
+                        rows,
+                    }
+                    .into());
+                }
                 let items = client.read(&path, &[("user_id", owner)], true).await?;
                 let games = items.as_array().context("invalid station products")?;
                 if cmd == "game_hide" || cmd == "game_show" {
@@ -1059,42 +1091,8 @@ impl App {
                     ));
                     return Ok("".into());
                 }
-                if cmd == "game" {
-                    let product = id(args)?;
-                    let Some(game) = games.iter().find(|g| Self::product_id(g) == Some(product))
-                    else {
-                        return Ok("Игра не найдена.".into());
-                    };
-                    let rows = Self::enabled(game)
-                        .filter(|_| product.len() <= 58)
-                        .map(|enabled| {
-                            vec![vec![button(
-                                if enabled {
-                                    "Скрыть"
-                                } else {
-                                    "Показать"
-                                },
-                                format!("{}|g={product}", if enabled { "gh" } else { "gw" }),
-                            )]]
-                        })
-                        .unwrap_or_default();
-                    let mut rows = rows;
-                    if product.len() <= 58 {
-                        rows.push(vec![button(
-                            "Скрыть на всех станциях",
-                            format!("gt|g={product}"),
-                        )]);
-                    }
-                    return Ok(View {
-                        text: html(Self::product_name(game)),
-                        rows,
-                    }
-                    .into());
-                }
-                let visible = games
-                    .iter()
-                    .filter(|g| cmd != "disabled" || Self::enabled(g) == Some(false))
-                    .collect::<Vec<_>>();
+                let mut visible = games.iter().collect::<Vec<_>>();
+                visible.sort_by_key(|game| Self::product_name(game).to_lowercase());
                 let page = page.min(visible.len().saturating_sub(1) / 10);
                 let mut rows = vec![];
                 for g in visible.iter().skip(page * 10).take(10) {
@@ -1102,7 +1100,25 @@ impl App {
                         Self::product_id(g).filter(|p| p.len() <= 58 && id(p).is_ok())
                     {
                         rows.push(vec![button(
-                            Self::product_name(g),
+                            {
+                                let flags = Self::product_flags(g);
+                                let known = Self::enabled(g).is_some()
+                                    && g["published"].as_bool().is_some()
+                                    && g["available"].as_bool().is_some();
+                                let marker = if !flags.is_empty() {
+                                    "🚫"
+                                } else if known {
+                                    "✅"
+                                } else {
+                                    "ℹ️"
+                                };
+                                let suffix = if flags.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", flags.join(", "))
+                                };
+                                format!("{marker} {}{suffix}", Self::product_name(g))
+                            },
                             format!("gs|g={product}"),
                         )]);
                     }
@@ -1119,13 +1135,15 @@ impl App {
                 }
                 View {
                     text: format!(
-                        "{}: {}",
-                        if cmd == "disabled" {
-                            "Проблемные продукты"
+                        "Игры станции {} · стр. {}/{}\nВыберите игру:{}",
+                        html(&st.name),
+                        page + 1,
+                        visible.len().div_ceil(10).max(1),
+                        if visible.is_empty() {
+                            "\nИгры не найдены."
                         } else {
-                            "Выберите игру"
-                        },
-                        html(&st.name)
+                            ""
+                        }
                     ),
                     rows,
                 }
@@ -1144,12 +1162,8 @@ impl App {
                     .await?;
                 let current = result["description"].as_str().unwrap_or_default();
                 if cmd == "server_source" {
-                    format!(
-                        "{}\n<pre>{}</pre>",
-                        html(&st.name),
-                        html(&current.chars().take(2000).collect::<String>())
-                    )
-                    .into()
+                    view::server_source(st, result["name"].as_str().unwrap_or(&st.name), current)
+                        .into()
                 } else {
                     if args.is_empty() || args.chars().count() > 1500 {
                         return Ok("Укажите новое описание (до 1500 символов): /server_description &lt;text&gt;.".into());
@@ -1299,27 +1313,88 @@ impl App {
         v["enabled"].as_bool().or(v["is_enabled"].as_bool())
     }
 
-    fn management(st: &Station) -> View {
-        let onoff = |v: Option<bool>| if v == Some(true) { "0" } else { "1" };
-        View {
-            text: format!("Управление станцией: {}", html(&st.name)),
-            rows: vec![
-                vec![button(
-                    "Публикация",
-                    format!("rp|s={}|e={}", st.uuid, onoff(st.published)),
-                )],
-                vec![button(
-                    "Полный доступ",
-                    format!("rd|s={}|e={}", st.uuid, onoff(st.allow_desktop)),
-                )],
-                vec![button(
-                    "Обновления",
-                    format!("ru|s={}|e={}", st.uuid, onoff(st.disable_updates)),
-                )],
-                vec![button("Игры", "mg"), button("Исходник описания", "mx")],
-                vec![button("Назад", "mp")],
-            ],
+    async fn management(
+        &self,
+        st: &Station,
+        client: &mut Drova<'_>,
+        owner: &str,
+        timezone: chrono_tz::Tz,
+    ) -> Result<View> {
+        let source = client
+            .read(
+                &format!("/server-manager/servers/{}", st.uuid),
+                &[("user_id", owner)],
+                true,
+            )
+            .await?;
+        let (latest, failed) = match client.session_page(owner, Some(&st.uuid), 1).await {
+            Ok(list) => (
+                list.into_iter().find(|r| {
+                    r.server_id == st.uuid && r.merchant_id.as_deref().is_none_or(|id| id == owner)
+                }),
+                false,
+            ),
+            Err(e) if needs_token(&e) => {
+                return Err(e);
+            }
+            Err(_) => (None, true),
+        };
+        let fetched;
+        let catalog = if self.catalog.is_empty() && latest.is_some() {
+            fetched = Self::products(client).await.unwrap_or_default();
+            &fetched
+        } else {
+            &self.catalog
+        };
+        let desktop = source["allow_desktop"].as_bool().or(st.allow_desktop);
+        let updates_disabled = source["disable_updates"].as_bool().or(st.disable_updates);
+        let state_button =
+            |state: Option<bool>, true_label: &str, false_label: &str, action: &str| {
+                state.map(|v| {
+                    button(
+                        if v { true_label } else { false_label },
+                        format!("{action}|s={}|e={}", st.uuid, if v { "0" } else { "1" }),
+                    )
+                })
+            };
+        let mut text = format!(
+            "<b>{}</b>\n{}",
+            html(&st.name),
+            view::station_latest_session(
+                latest.as_ref(),
+                failed,
+                catalog,
+                timezone,
+                chrono::Utc::now().timestamp_millis()
+            )
+        );
+        let mut rows = Vec::new();
+        if let Some(b) = state_button(st.published, "✅ Опубликована", "🚫 Скрыта", "rp")
+        {
+            rows.push(vec![b]);
+        } else {
+            text.push_str("\nПубликация: неизвестно");
         }
+        let mut controls = Vec::new();
+        if let Some(b) = state_button(desktop, "✅ Полный доступ", "🚫 Полный доступ", "rd")
+        {
+            controls.push(b);
+        } else {
+            text.push_str("\nПолный доступ: неизвестно");
+        }
+        // disable_updates is inverse of visible updates-on state and callback toggles the underlying flag.
+        if let Some(b) = state_button(updates_disabled, "🚫 Обновления", "✅ Обновления", "ru")
+        {
+            controls.push(b);
+        } else {
+            text.push_str("\nОбновления: неизвестно");
+        }
+        if !controls.is_empty() {
+            rows.push(controls);
+        }
+        rows.push(vec![button("🎮 Игры", "mg"), button("📝 Описание", "mx")]);
+        rows.push(vec![button("Назад", "mp")]);
+        Ok(View { text, rows })
     }
     fn preview(&mut self, chat: i64, owner: String, operation: Operation, text: String) -> View {
         let max = Duration::from_secs(300);
@@ -1360,15 +1435,15 @@ impl App {
             return Ok("Отменено.".into());
         }
         let profile = self.store.profile(chat)?;
-        let (Some(token), Some(owner)) = (profile.token, profile.owner) else {
+        let (Some(token), Some(owner)) = (profile.token.as_deref(), profile.owner.as_deref())
+        else {
             return Ok(EXPIRED.into());
         };
         if owner != p.owner {
             return Ok(EXPIRED.into());
         }
-        let mut client = self.drova(&token);
-        let stations = client.stations(&owner).await?;
-        self.save_renewed(chat, &token, &client.token)?;
+        let mut client = self.drova(token).bind(&self.store, chat, &profile)?;
+        let stations = client.stations(owner).await?;
         let selected = profile
             .station
             .as_deref()
@@ -1412,13 +1487,12 @@ impl App {
                     return Ok(STALE.into());
                 };
                 let path = format!("/server-manager/servers/{station}");
-                let source = client.read(&path, &[("user_id", &owner)], true).await?;
+                let source = client.read(&path, &[("user_id", owner)], true).await?;
                 if source["description"].as_str() != Some(&expected)
                     || source["name"].as_str() != Some(&name)
                 {
                     return Ok(STALE.into());
                 }
-                self.save_renewed(chat, &token, &client.token)?;
                 client
                     .write_once(
                         reqwest::Method::PUT,
@@ -1437,7 +1511,7 @@ impl App {
                     return Ok(STALE.into());
                 };
                 let path = format!("/server-manager/serverproduct/list4edit2/{station}");
-                let products = client.read(&path, &[("user_id", &owner)], true).await?;
+                let products = client.read(&path, &[("user_id", owner)], true).await?;
                 let state = products
                     .as_array()
                     .and_then(|rows| rows.iter().find(|g| Self::product_id(g) == Some(&product)))
@@ -1445,7 +1519,6 @@ impl App {
                 if state != Some(expected) {
                     return Ok(STALE.into());
                 }
-                self.save_renewed(chat, &token, &client.token)?;
                 client
                     .write_once(
                         reqwest::Method::POST,
@@ -1459,12 +1532,11 @@ impl App {
                 "Настройка игры изменена.".into()
             }
             Operation::HideProductEverywhere { product, targets } => {
-                if Self::active_product_stations(&mut client, &owner, &stations, &product).await?
+                if Self::active_product_stations(&mut client, owner, &stations, &product).await?
                     != targets
                 {
                     return Ok(STALE.into());
                 }
-                self.save_renewed(chat, &token, &client.token)?;
                 let mut changed = 0usize;
                 for station in &targets {
                     if client.write_once(reqwest::Method::POST,&format!("/server-manager/serverproduct/set_enabled/{station}/{product}/false"),Some(&json!({}))).await.is_err(){
