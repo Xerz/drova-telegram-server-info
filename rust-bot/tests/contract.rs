@@ -233,3 +233,102 @@ fn export_respects_profile_timezone_at_the_date_boundary() {
     assert_eq!(yekat[0][6], "2026-12-05");
     assert_eq!(yekat[0][20], "4");
 }
+
+#[test]
+fn game_selection_edits_preserve_modes_cursor_pending_and_activation() {
+    use drova_telegram_rust::store::{Store, saved_game_selection};
+    use serde_json::Value;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store::open(
+        &tmp.path().join("fresh.sqlite3"),
+        &fernet::Fernet::generate_key(),
+    )
+    .unwrap();
+    for (chat, mode) in [
+        (1, "off"),
+        (2, "all"),
+        (3, "all_supported"),
+        (4, "selected:steam:1"),
+    ] {
+        db.connect(chat, "merchant", "fixture-token").unwrap();
+        db.set_notice(chat, "games", chat, mode).unwrap();
+        db.ingest_page(chat, "games", &[], Some("fixture:1"), 0, true)
+            .unwrap();
+        db.ingest_page(
+            chat,
+            "games",
+            &[("fixture:2".into(), "accepted".into())],
+            Some("fixture:2"),
+            0,
+            true,
+        )
+        .unwrap();
+        let before = db.notice(chat, "games").unwrap().unwrap();
+        let selected = ["steam:2".to_string()].into_iter().collect();
+        assert_eq!(
+            db.edit_game_selection(chat, &selected, true, 10.0, &[])
+                .unwrap(),
+            1
+        );
+        let after = db.notice(chat, "games").unwrap().unwrap();
+        assert_eq!(
+            after.mode,
+            if mode.starts_with("selected:") {
+                "selected:steam:1,steam:2"
+            } else {
+                mode
+            }
+        );
+        assert_eq!(after.cursor, before.cursor);
+        assert_eq!(after.initialized, before.initialized);
+        assert_eq!(after.suspended, before.suspended);
+        let policy: Value = serde_json::from_str(after.game_policy.as_ref().unwrap()).unwrap();
+        assert_eq!(policy["selected"]["steam:2"], 10.0);
+        if chat == 4 {
+            assert_eq!(policy["selected"]["steam:1"], 0.0);
+        }
+        assert!(
+            saved_game_selection(Some(&after))
+                .unwrap()
+                .contains("steam:2")
+        );
+        assert_eq!(
+            db.edit_game_selection(chat, &selected, true, 20.0, &[])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.notice(chat, "games").unwrap().unwrap().game_policy,
+            after.game_policy
+        );
+        if mode != "off" {
+            assert_eq!(
+                db.pending_game_events(chat).unwrap(),
+                [("fixture:2".into(), "accepted".into())]
+            );
+        }
+        db.edit_game_selection(chat, &selected, false, 30.0, &[])
+            .unwrap();
+        assert!(
+            !saved_game_selection(db.notice(chat, "games").unwrap().as_ref())
+                .unwrap()
+                .contains("steam:2")
+        );
+        let selected = ["steam:2".to_string()].into_iter().collect();
+        db.edit_game_selection(chat, &selected, true, 40.0, &[])
+            .unwrap();
+        let before_activation = db.notice(chat, "games").unwrap().unwrap();
+        if chat != 4 {
+            db.set_game_mode(chat, "selected", 50.0).unwrap();
+            let activated = db.notice(chat, "games").unwrap().unwrap();
+            assert_eq!(activated.mode, "selected:steam:2");
+            assert_eq!(activated.cursor, before_activation.cursor);
+            assert_eq!(activated.initialized, before_activation.initialized);
+            let policy: Value =
+                serde_json::from_str(activated.game_policy.as_ref().unwrap()).unwrap();
+            assert_eq!(policy["selected"]["steam:2"], 40.0);
+            assert_eq!(policy["enabled_since"], 50.0);
+            assert!(db.pending_game_events(chat).unwrap().is_empty());
+        }
+    }
+}

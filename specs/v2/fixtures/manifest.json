@@ -1,5 +1,6 @@
 {
   "api": {
+    "token_renewal.json": "Synthetic credential rotation, isolation and reconnect cases.",
     "account.json": "Authenticated account parsing and token validation success path.",
     "products_full.json": "Public product catalog parsing and product title cache tests.",
     "servers.json": "Station list parsing, station picker, station cache, current dashboard tests.",
@@ -31,6 +32,7 @@
     "endpoints.json": "External, internal and empty endpoint groups.",
     "expected-messages.md": "Snapshot intent for key renderers.",
     "steam-digest.html": "Exact hourly digest with duplicate app observations and escaped titles.",
+    "game-updates-feed.json": "Synthetic mixed-provider coverage, stale/error states, and game menu pagination.",
     "feedback.json": "Synthetic deterministic feedback, midnight, usage overlap and client suffix collision.",
     "feedback-channel.json": "Synthetic Telegram channel selection, forwarding, rights and compact feedback contract."
   },

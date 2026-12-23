@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use fernet::Fernet;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +10,42 @@ pub struct Store {
     cipher: Fernet,
 }
 
+// Keep the verified owner and subscription keys. The encrypted tag is not a
+// legal HTTP header, including for a pre-upgrade binary after a rollback.
+const PAUSED: &str = "\0drova:reauth:v1\0";
+
+pub(crate) struct Credential<'a> {
+    store: &'a Store,
+    chat: i64,
+    owner: String,
+    sealed: String,
+}
+
+impl Credential<'_> {
+    // The compare-and-swap also detects re-login with the same plaintext.
+    pub(crate) fn replace(&mut self, value: &str) -> Result<()> {
+        let next = self.store.cipher.encrypt(value.as_bytes());
+        let changed = self.store.connection.execute(
+            "UPDATE profiles SET encrypted_token=?
+             WHERE chat_id=? AND owner=? AND encrypted_token=?",
+            params![next, self.chat, self.owner, self.sealed],
+        )?;
+        anyhow::ensure!(changed == 1, "credential changed during renewal");
+        self.sealed = next;
+        Ok(())
+    }
+
+    pub(crate) fn pause(&mut self, old: &str) -> Result<()> {
+        self.replace(&format!("{PAUSED}{old}"))
+    }
+
+    pub(crate) fn revoke(&mut self) -> Result<()> {
+        self.replace(PAUSED)
+    }
+}
+
 pub struct Profile {
+    sealed: Option<String>,
     pub token: Option<String>,
     pub limit: u32,
     pub owner: Option<String>,
@@ -19,6 +55,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            sealed: None,
             token: None,
             limit: 5,
             owner: None,
@@ -162,15 +199,18 @@ impl Store {
             return Ok(Profile::default());
         };
         let token = cipher
+            .as_deref()
             .map(|token| -> Result<_> {
                 let bytes = self
                     .cipher
-                    .decrypt(&token)
+                    .decrypt(token)
                     .map_err(|_| anyhow::anyhow!("could not decrypt stored token"))?;
                 Ok(String::from_utf8(bytes)?)
             })
-            .transpose()?;
+            .transpose()?
+            .filter(|value| !value.starts_with(PAUSED));
         Ok(Profile {
+            sealed: cipher,
             token,
             owner,
             station,
@@ -179,27 +219,47 @@ impl Store {
         })
     }
     pub fn connect(&self, chat: i64, owner: &str, token: &str) -> Result<()> {
-        if token.is_empty() || owner.is_empty() {
+        if token.is_empty() || token.contains('\0') || owner.is_empty() {
             bail!("empty account or token")
         }
+        let encrypted = self.cipher.encrypt(token.as_bytes());
         let tx = self.connection.unchecked_transaction()?;
-        tx.execute("DELETE FROM notice_subscriptions WHERE chat_id=?", [chat])?;
-        tx.execute(
-            "INSERT INTO profiles(chat_id,owner,encrypted_token) VALUES(?,?,?)
-             ON CONFLICT(chat_id) DO UPDATE SET owner=excluded.owner, encrypted_token=excluded.encrypted_token, station=NULL",
-            params![chat,owner,self.cipher.encrypt(token.as_bytes())])?;
+        let same_owner = tx.execute(
+            "UPDATE profiles SET encrypted_token=? WHERE chat_id=? AND owner=?",
+            params![encrypted, chat, owner],
+        )?;
+        if same_owner == 1 {
+            // Invalidate old feedback controls without lifting Telegram suspensions.
+            tx.execute(
+                "UPDATE notice_subscriptions SET revision='r'||lower(hex(randomblob(8)))
+                 WHERE chat_id=? AND kind IN ('personal','channel')",
+                [chat],
+            )?;
+        } else {
+            tx.execute("DELETE FROM notice_subscriptions WHERE chat_id=?", [chat])?;
+            tx.execute(
+                "INSERT INTO profiles(chat_id,owner,encrypted_token) VALUES(?,?,?)
+                 ON CONFLICT(chat_id) DO UPDATE SET owner=excluded.owner,
+                    encrypted_token=excluded.encrypted_token, station=NULL",
+                params![chat, owner, encrypted],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
-    pub fn renew(&self, chat: i64, old: &str, token: &str) -> Result<()> {
-        if self.profile(chat)?.token.as_deref() == Some(old) {
-            self.connection.execute(
-                "UPDATE profiles SET encrypted_token=? WHERE chat_id=?",
-                params![self.cipher.encrypt(token.as_bytes()), chat],
-            )?;
-        }
-        Ok(())
+    pub(crate) fn credential(&self, chat: i64, profile: &Profile) -> Result<Credential<'_>> {
+        anyhow::ensure!(profile.token.is_some(), "not connected");
+        Ok(Credential {
+            store: self,
+            chat,
+            owner: profile.owner.clone().context("missing owner")?,
+            sealed: profile
+                .sealed
+                .clone()
+                .context("missing stored credential")?,
+        })
     }
+
     pub fn limit(&self, chat: i64, limit: u32) -> Result<()> {
         if !(1..=100).contains(&limit) {
             bail!("invalid session limit")
@@ -237,6 +297,101 @@ pub struct Notice {
     pub suspended: bool,
     pub game_policy: Option<String>,
 }
+const MAX_MANUAL_GAMES: usize = 4096;
+
+fn selection_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 40
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b":_-".contains(&c))
+}
+
+fn mode_name(mode: &str) -> &str {
+    if mode.starts_with("selected:") {
+        "selected"
+    } else {
+        mode
+    }
+}
+
+fn game_selection_policy(notice: Option<&Notice>) -> Result<serde_json::Value> {
+    use serde_json::{Value, json};
+    let mode = notice.map(|s| s.mode.as_str()).unwrap_or("off");
+    let base = mode_name(mode);
+    if !matches!(base, "off" | "all" | "all_supported" | "selected") {
+        bail!("invalid stored game mode");
+    }
+    let ids = mode
+        .strip_prefix("selected:")
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect::<std::collections::BTreeSet<_>>();
+    if ids.iter().any(|id| !selection_id(id)) {
+        bail!("invalid stored game selection");
+    }
+    let mut policy: Value = match notice.and_then(|s| s.game_policy.as_deref()) {
+        Some(raw) => serde_json::from_str(raw).context("invalid stored game policy")?,
+        None => json!({
+            "mode": base, "enabled_since": 0.0, "suspended": notice.is_some_and(|s| s.suspended),
+            "selected": ids.iter().map(|id| (id, 0.0)).collect::<std::collections::BTreeMap<_,_>>(),
+        }),
+    };
+    if !policy.is_object() {
+        bail!("invalid stored game policy");
+    }
+    // The accepted older policy contract permits omitted fields with defaults.
+    if policy.get("enabled_since").is_none() {
+        policy["enabled_since"] = json!(0.0);
+    }
+    if policy.get("suspended").is_none() {
+        policy["suspended"] = json!(false);
+    }
+    if policy.get("selected").is_none() {
+        policy["selected"] = json!({});
+    }
+    if policy["mode"].as_str() != Some(base)
+        || policy["enabled_since"]
+            .as_f64()
+            .is_none_or(|t| !t.is_finite())
+        || policy["suspended"].as_bool().is_none()
+    {
+        bail!("invalid stored game policy");
+    }
+    let selected = policy
+        .get_mut("selected")
+        .and_then(Value::as_object_mut)
+        .context("invalid stored game selection")?;
+    if selected.len() > MAX_MANUAL_GAMES
+        || selected
+            .iter()
+            .any(|(id, at)| !selection_id(id) || at.as_f64().is_none_or(|t| !t.is_finite()))
+    {
+        bail!("invalid stored game selection");
+    }
+    if base == "selected"
+        && ids
+            != selected
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+    {
+        bail!("inconsistent stored game selection");
+    }
+    Ok(policy)
+}
+
+pub fn saved_game_selection(notice: Option<&Notice>) -> Result<std::collections::BTreeSet<String>> {
+    let policy = game_selection_policy(notice)?;
+    Ok(policy["selected"]
+        .as_object()
+        .expect("validated policy")
+        .keys()
+        .cloned()
+        .collect())
+}
+
 pub struct QueuedNotice {
     pub chat: i64,
     pub kind: String,
@@ -319,6 +474,132 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    // Change only the selected set. Unlike set_notice this preserves the
+    // subscription period, cursor, initialized flag, retries and pending parts.
+    // Previously accepted unrelated events and exact legacy parts are never cleared.
+    pub fn edit_game_selection(
+        &self,
+        chat: i64,
+        ids: &std::collections::BTreeSet<String>,
+        add: bool,
+        now: f64,
+        cancel_keys: &[String],
+    ) -> Result<usize> {
+        if !now.is_finite() || ids.iter().any(|id| !selection_id(id)) {
+            bail!("invalid game selection");
+        }
+        let existing = self.notice(chat, "games")?;
+        let mut policy = game_selection_policy(existing.as_ref())?;
+        let mode = policy["mode"]
+            .as_str()
+            .expect("validated policy")
+            .to_owned();
+        let selected = policy["selected"]
+            .as_object_mut()
+            .expect("validated policy");
+        let mut changed = 0;
+        for id in ids {
+            if add {
+                if !selected.contains_key(id) {
+                    selected.insert(id.clone(), serde_json::json!(now));
+                    changed += 1;
+                }
+            } else if selected.remove(id).is_some() {
+                changed += 1;
+            }
+        }
+        if selected.len() > MAX_MANUAL_GAMES {
+            bail!("too many selected games");
+        }
+        if changed == 0 {
+            return Ok(0);
+        }
+        let mode = if mode == "selected" {
+            format!(
+                "selected:{}",
+                selected
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        } else {
+            mode
+        };
+        let tx = self.connection.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO notice_subscriptions(chat_id,kind,target,mode,game_policy)
+             VALUES(?,'games',?,?,?)
+             ON CONFLICT(chat_id,kind) DO UPDATE SET mode=excluded.mode,game_policy=excluded.game_policy",
+            params![chat, chat, mode, policy.to_string()],
+        )?;
+        if !add && mode.starts_with("selected:") {
+            for key in cancel_keys {
+                tx.execute(
+                    "UPDATE notice_events SET body=NULL WHERE chat_id=? AND kind='games'
+                     AND event_key=? AND exact=0 AND body IS NOT NULL",
+                    params![chat, key],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn pending_game_events(&self, chat: i64) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT event_key,body FROM notice_events WHERE chat_id=? AND kind='games'
+             AND body IS NOT NULL AND exact=0",
+        )?;
+        Ok(stmt
+            .query_map([chat], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Explicit mode changes begin a new period and discard the old period's
+    // pending notifications (as specified), but preserve the saved choices and
+    // cursor/ack history. An identical active-mode callback is idempotent.
+    pub fn set_game_mode(&self, chat: i64, mode: &str, now: f64) -> Result<()> {
+        if !matches!(mode, "off" | "all" | "all_supported" | "selected") || !now.is_finite() {
+            bail!("invalid game mode");
+        }
+        let existing = self.notice(chat, "games")?;
+        let mut policy = game_selection_policy(existing.as_ref())?;
+        if policy["mode"] == mode
+            && !existing.as_ref().is_some_and(|s| s.suspended)
+            && policy["suspended"] != true
+        {
+            return Ok(());
+        }
+        let encoded = if mode == "selected" {
+            format!(
+                "selected:{}",
+                policy["selected"]
+                    .as_object()
+                    .expect("validated policy")
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        } else {
+            mode.to_owned()
+        };
+        policy["mode"] = serde_json::json!(mode);
+        policy["enabled_since"] = serde_json::json!(now);
+        policy["suspended"] = serde_json::json!(false);
+        let tx = self.connection.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO notice_subscriptions(chat_id,kind,target,mode,game_policy)
+             VALUES(?,'games',?,?,?)
+             ON CONFLICT(chat_id,kind) DO UPDATE SET mode=excluded.mode,game_policy=excluded.game_policy,suspended=0",
+            params![chat, chat, encoded, policy.to_string()],
+        )?;
+        tx.execute("UPDATE notice_events SET body=NULL WHERE chat_id=? AND kind='games' AND body IS NOT NULL", [chat])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn drop_notice(&self, chat: i64, kind: &str) -> Result<()> {
         self.connection.execute(
             "DELETE FROM notice_subscriptions WHERE chat_id=? AND kind=?",
@@ -419,10 +700,20 @@ impl Store {
         Ok(())
     }
     pub fn outbox(&self, now: i64) -> Result<Vec<QueuedNotice>> {
+        self.outbox_except_paused(now, &BTreeSet::new())
+    }
+
+    // Exclude paused feedback before LIMIT so it cannot starve other chats.
+    pub fn outbox_except_paused(
+        &self,
+        now: i64,
+        paused: &BTreeSet<i64>,
+    ) -> Result<Vec<QueuedNotice>> {
         let mut stmt = self.connection.prepare(
             "SELECT e.chat_id,e.kind,s.target,e.event_key,e.body,e.exact,e.attempts
             FROM notice_events e JOIN notice_subscriptions s USING(chat_id,kind)
             WHERE e.body IS NOT NULL AND s.mode!='off' AND s.suspended=0 AND e.due<=?
+            AND (e.kind='games' OR e.chat_id NOT IN (SELECT value FROM json_each(?)))
             AND NOT EXISTS (
                SELECT 1 FROM notice_events pre WHERE pre.chat_id=e.chat_id AND pre.kind=e.kind
                  AND pre.body IS NOT NULL AND pre.exact=1 AND (e.exact=0 OR pre.rowid<e.rowid)
@@ -430,7 +721,7 @@ impl Store {
             ORDER BY e.due,e.rowid LIMIT 100",
         )?;
         Ok(stmt
-            .query_map([now], |r| {
+            .query_map(params![now, serde_json::to_string(paused)?], |r| {
                 Ok(QueuedNotice {
                     chat: r.get(0)?,
                     kind: r.get(1)?,
@@ -493,6 +784,68 @@ impl Store {
         if changed != 1 {
             bail!("notice acknowledgement was not recorded");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn only_ambiguous_rotation_retains_the_encrypted_old_secret() -> Result<()> {
+        let dir = tempdir()?;
+        let key = Fernet::generate_key();
+        let db = Store::open(&dir.path().join("profiles.db"), &key)?;
+        db.connect(1, "same", "original")?;
+        let mut credential = db.credential(1, &db.profile(1)?)?;
+        credential.pause("original")?;
+        let paused = db.profile(1)?;
+        assert!(paused.token.is_none());
+        assert_eq!(
+            db.cipher.decrypt(&paused.sealed.unwrap()).unwrap(),
+            format!("{PAUSED}original").as_bytes()
+        );
+        credential.revoke()?;
+        let revoked = db.profile(1)?;
+        assert!(revoked.token.is_none());
+        assert_eq!(revoked.owner.as_deref(), Some("same"));
+        assert_eq!(
+            db.cipher.decrypt(&revoked.sealed.unwrap()).unwrap(),
+            PAUSED.as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_refresh_cannot_overwrite_reconnect_logout_or_another_refresh() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("profiles.db");
+        let key = Fernet::generate_key();
+        let db = Store::open(&path, &key)?;
+        db.connect(1, "same", "original")?;
+        let profile = db.profile(1)?;
+        let mut stale = db.credential(1, &profile)?;
+        let mut active = db.credential(1, &profile)?;
+        active.pause("original")?;
+        assert!(stale.pause("original").is_err());
+        let reopened = Store::open(&path, &key)?;
+        let paused = reopened.profile(1)?;
+        assert!(paused.token.is_none());
+        assert_eq!(paused.owner.as_deref(), Some("same"));
+        reopened.connect(1, "same", "original")?;
+        assert!(active.replace("late").is_err());
+        assert!(stale.replace("late").is_err());
+        let mut second = db.credential(1, &db.profile(1)?)?;
+        second.pause("original")?;
+        second.replace("new")?;
+        second.pause("new")?;
+        second.replace("newer")?;
+        assert_eq!(reopened.profile(1)?.token.as_deref(), Some("newer"));
+        reopened.logout(1)?;
+        assert!(second.replace("late").is_err());
+        assert!(db.profile(1)?.owner.is_none());
         Ok(())
     }
 }

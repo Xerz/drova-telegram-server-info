@@ -1,7 +1,6 @@
 """Exercise opt-in, quiet first enable and duplicate suppression over loopback."""
 import http.server
 import json
-import os
 import pathlib
 import sqlite3
 import subprocess
@@ -9,10 +8,16 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import closing
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 ME = 200
 CHAT = 100
 CHANNEL = -100123
+BINARY = str(pathlib.Path(sys.argv[1]).resolve())
+FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "specs/v2/fixtures/api"
+AUTH = json.loads((FIXTURES / "token_renewal.json").read_text())
 KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 events = []
 buttons = []
@@ -21,6 +26,7 @@ preview_nonces = []
 LONG = "начало<&\"Ω😀" * 280 + "финал-отзыва"
 polls = 0
 watcher_polls = 0
+watcher_observed = None
 boot_epoch = int(time.time() * 1000)
 done = threading.Event()
 request_membership = threading.Event()
@@ -29,6 +35,16 @@ request_wizard = threading.Event()
 wizard_confirmed = threading.Event()
 wizard_swap_checked = threading.Event()
 allow_wizard_confirm = threading.Event()
+
+
+def bot_env(server, database):
+    url = f"http://127.0.0.1:{server.server_port}"
+    return dict(TELEGRAM_API_BASE=url, DROVA_BASE_URL=url, STEAM_WATCHER_URL=url,
+                TELEGRAM_BOT_TOKEN="123:synthetic", BOT_SECRET_KEY=KEY,
+                STEAM_WATCHER_TOKEN="fake-watcher", GAME_UPDATES_ENABLED="true",
+                RUST_BOT_DB=str(database), RUST_PORT_TEST_NOTICE_SECONDS="1",
+                TZ="Asia/Yekaterinburg")
+
 
 def message(i, text):
     return {"update_id":i, "message":{"from":{"id":CHAT},"message_id":i,
@@ -50,7 +66,7 @@ def channel_input(i, actor=CHAT, **fields):
 
 def review(i):
     return {"uuid":f"review-{i}","server_id":"station","created_on":boot_epoch-100000,
-        "finished_on":boot_epoch,"merchant_id":"test-owner","client_id":"test-customer","score":4,
+        "finished_on":boot_epoch,"merchant_id":AUTH["owner"],"client_id":"test-customer","score":4,
         "score_text":f"test-review-{i}" + (LONG if i == 2 else "")}
 
 class Stub(http.server.BaseHTTPRequestHandler):
@@ -68,12 +84,12 @@ class Stub(http.server.BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        global polls, watcher_polls
+        global polls, watcher_polls, watcher_observed
         path = self.path.split("?",1)[0]
         if path.startswith("/v2/"):
             assert self.headers["Authorization"] == "Bearer fake-watcher"
         response = {
-            "/accounting/myaccount":{"uuid":"test-owner"},
+            "/accounting/myaccount":{"uuid":AUTH["owner"]},
             "/product-manager/product/listfull2":[],
             "/server-manager/servers":[{"uuid":"station","name":"Synthetic"}],
             "/v2/games":{"games":[{"id":"steam:1","title":"Synthetic game","provider":"steam"}]},
@@ -99,9 +115,11 @@ class Stub(http.server.BaseHTTPRequestHandler):
                     ).fetchone()
                     is not None
                 )
+            if ready and watcher_observed is None:
+                watcher_observed = datetime.now(UTC)
             self.send_body({"events":[] if not ready else [{"id":"steam:1","title":"Synthetic game",
                 "stream_id":"synthetic-stream","provider":"steam","seq":42,"buildid":"new",
-                "observed_at":"2026-12-15T18:14:00Z",
+                "observed_at":watcher_observed.isoformat(),
                 "news_url":"https://store.steampowered.com/news/app/1"}],
                 "next_cursor":f"stream:{watcher_polls}","has_more":False})
         elif path in response:
@@ -123,8 +141,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
         elif action == "getUpdates":
             assert args["allowed_updates"] == ["message", "callback_query", "my_chat_member"]
             if args["offset"] == 0:
-                result = [message(1,"/token fake-only"),message(2,f"/feedback_channel {CHANNEL}"),
-                    cb(3,"fm|c=on"),cb(4,"fcm|d=wrong|c=on"),cb(5,"um|c=all"),cb(6,"fc")]
+                result = [message(1,"/token " + AUTH["initial"]),
+                    message(2,f"/feedback_channel {CHANNEL}"),
+                    cb(3,"fm|c=on"),cb(4,"fcm|d=wrong|c=on"),cb(5,"um|c=selected"),cb(6,"fc")]
             elif args["offset"] == 7:
                 revisioned = next(
                     x for x in reversed(buttons) if x.startswith("fcm|") and x.endswith("c=on")
@@ -192,17 +211,100 @@ class Stub(http.server.BaseHTTPRequestHandler):
             return self.send_error(404)
         self.send_body({"ok":True,"result":result})
 
+
+class RenewalStub(Stub):
+    def do_GET(self):
+        case = self.server
+        path = self.path.partition("?")[0]
+        if path == "/v2/events":
+            # One watcher read witnesses each tick even when feedback is suspended.
+            case.ticks += 1
+            return self.send_body({"events": [], "next_cursor": "stream:42", "has_more": False})
+        if path != "/session-manager/sessions":
+            return super().do_GET()
+        token = self.headers.get("X-Auth-Token")
+        case.reads.append(token)
+        if token == AUTH["initial"]:
+            return self.send_error(401)
+        if len(case.reads) == 2:
+            return self.send_error(503)  # First read after a successful renewal.
+        self.send_body({"sessions": []})
+
+    def do_POST(self):
+        case = self.server
+        if self.path == "/token-verifier/renewProxyToken":
+            case.renewals.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if case.mode == "lost":
+                return
+            if case.mode == "unavailable":
+                return self.send_error(503)
+            return self.send_body(AUTH["success"])
+        if self.path.endswith("/getUpdates"):
+            if case.ticks >= 2:
+                case.complete.set()
+            time.sleep(.025)
+            return self.send_body({"ok": True, "result": []})
+        super().do_POST()
+
+
+def background_renewal(source, mode):
+    with tempfile.TemporaryDirectory() as work, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), RenewalStub
+    ) as case, closing(sqlite3.connect(pathlib.Path(work, "bot.sqlite3"))) as db:
+        # Start from the channel and encrypted profile created by the UI test.
+        source.backup(db)
+        db.execute("UPDATE notice_subscriptions SET mode='off' WHERE kind='personal'")
+        db.execute("UPDATE notice_subscriptions SET initialized=1 WHERE kind='channel'")
+        due = 2**40 if mode == "renewed" else 0
+        db.execute("INSERT INTO notice_events VALUES(?, 'channel', 'pending', 'part', ?, 1, 2)",
+                   (CHAT, due))
+        db.commit()
+        events.clear()
+        case.mode, case.renewals, case.reads = mode, [], []
+        marker = pathlib.Path(work, "release.json")
+        env = bot_env(case, "bot.sqlite3")
+        env["RUST_RELEASE_STATE_FILE"] = str(marker)
+        threading.Thread(target=case.serve_forever, daemon=True).start()
+        try:
+            for _ in range(2):  # Repeat after a clean restart with the same DB and marker.
+                case.ticks, case.complete = 0, threading.Event()
+                with subprocess.Popen([BINARY], cwd=work, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as bot:
+                    try:
+                        assert case.complete.wait(6), (mode, "background polling stopped")
+                    finally:
+                        bot.terminate()
+                        out, err = bot.communicate(timeout=5)
+                        assert bot.returncode == 0, mode
+                        assert json.loads(marker.read_text())["drained"]
+                        for token in (AUTH["initial"], AUTH["success"]["proxyToken"]):
+                            assert token.encode() not in out + err
+        finally:
+            case.shutdown()
+        assert case.renewals == [{"proxy_token": AUTH["initial"]}], mode
+        if mode == "renewed":
+            assert case.reads[0] == AUTH["initial"] and len(case.reads) >= 5
+            assert all(t == AUTH["success"]["proxyToken"] for t in case.reads[1:])
+            assert not events
+        else:
+            assert case.reads == [AUTH["initial"]]
+            assert [(chat, "/token" in text) for chat, text in events] == [(CHAT, True)]
+        assert db.execute(
+            "SELECT target,mode,initialized FROM notice_subscriptions "
+            "WHERE chat_id=? AND kind='channel'", (CHAT,)
+        ).fetchall() == [(CHANNEL, "all", 1)]
+        assert db.execute(
+            "SELECT body,due,exact,attempts FROM notice_events WHERE chat_id=? "
+            "AND kind='channel' AND event_key='pending'", (CHAT,)
+        ).fetchall() == [("part", due, 1, 2)]
+
+
 with tempfile.TemporaryDirectory() as root:
     db_path = pathlib.Path(root,"data/drova-rust.sqlite3")
     with http.server.ThreadingHTTPServer(("127.0.0.1",0), Stub) as server:
         server.daemon_threads = True
-        url = f"http://127.0.0.1:{server.server_port}"
         threading.Thread(target=server.serve_forever,daemon=True).start()
-        child=subprocess.Popen([str(pathlib.Path(sys.argv[1]).resolve())],cwd=root,
-            env={**os.environ,"TZ":"Asia/Yekaterinburg","TELEGRAM_BOT_TOKEN":"123:synthetic","BOT_SECRET_KEY":KEY,
-                "TELEGRAM_API_BASE":url,"DROVA_BASE_URL":url,"RUST_PORT_TEST_NOTICE_SECONDS":"1",
-                "RUST_BOT_REQUIRE_MIGRATED":"0","RUST_BOT_DB":"data/drova-rust.sqlite3",
-                "GAME_UPDATES_ENABLED":"true","STEAM_WATCHER_TOKEN":"fake-watcher","STEAM_WATCHER_URL":url},
+        child=subprocess.Popen([BINARY],cwd=root, env=bot_env(server, db_path),
             stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         try:
             assert done.wait(12), (polls,watcher_polls,events)
@@ -241,9 +343,12 @@ with tempfile.TemporaryDirectory() as root:
             )
             db.execute("UPDATE notice_events SET due=0 WHERE kind='games'")
             db.commit()
+            observed = watcher_observed.astimezone(ZoneInfo("Asia/Yekaterinburg"))
             expected_digest = (
-                "<b>Обновления игр в Steam</b>\nОбнаружены: 2026-12-15 23:14–23:14\n\n"
-                '• <a href="https://store.steampowered.com/news/app/1">Synthetic game</a> — 23:14'
+                f"<b>Обновления игр в Steam</b>\nОбнаружены: {observed:%Y-%m-%d %H:%M}–"
+                f"{observed:%H:%M}\n\n"
+                '• <a href="https://store.steampowered.com/news/app/1">Synthetic game</a>'
+                f" — {observed:%H:%M}"
             )
             until = time.monotonic() + 8
             while time.monotonic() < until:
@@ -279,4 +384,18 @@ with tempfile.TemporaryDirectory() as root:
             if out or err:
                 print((out+err).decode(errors="replace"))
             assert child.returncode == 0, child.returncode
+        server.shutdown()
+        with closing(db):
+            for outcome in ("lost", "unavailable", "renewed"):
+                background_renewal(db, outcome)
 print("Offline feedback and watcher smoke passed")
+subprocess.run(
+    [sys.executable, str(pathlib.Path(__file__).with_name("game_updates_menu_smoke.py")),
+     sys.argv[1]],
+    check=True,
+)
+subprocess.run(
+    [sys.executable, str(pathlib.Path(__file__).with_name("game_updates_off_smoke.py")),
+     sys.argv[1]],
+    check=True,
+)

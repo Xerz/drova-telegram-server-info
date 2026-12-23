@@ -54,7 +54,22 @@ Old all mode remains Steam-only; all_supported explicitly includes every support
 /game_updates retains profile auth, search and pages of ten games, adding platform and
 coverage labels. Four modes: off, selected, all (Все Steam-игры), all_supported
 (Все поддерживаемые игры). Selections survive mode changes. Old numeric callbacks remain
-valid for Steam; new callbacks use compact object IDs and remain <=64 bytes.
+valid for Steam; new callbacks use compact object IDs and remain <=64 bytes. The panel displays the active mode, hourly digest explanation, selected count,
+suspension and disabled hints, Steam coverage and per-provider totals/unmapped counts,
+provider stale/error flags, catalog and last-check times in the chat timezone, and
+search/pagination controls. Unavailable watcher data shows an explicit warning and
+a refresh button; unknown coverage is not shown as a successful zero count. The
+Rust inline panel preserves its search and page during navigation and refresh.
+
+The game panel sorts saved manual selections first (each group alphabetically), even
+when All or Off is active. Manual add/remove changes only the saved set; selecting a
+mode explicitly activates it. Existing choices keep activation timestamps and pending
+notifications on additive edits. An idempotent repeat does not reset cursor or activation.
+
+The explicit Off action remains available even when the watcher catalogue is
+unavailable. It ends the current notification period locally, preserves the saved
+manual choices and cursor/acknowledgement history, and cancels pending game
+notifications. Catalogue recovery never re-enables alerts.
 
 Selecting a game includes supported linked launchers/resources. Shared launcher events
 are delivered once, eligible only after activation of at least one related game. Removal

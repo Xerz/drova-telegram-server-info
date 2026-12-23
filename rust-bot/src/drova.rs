@@ -1,4 +1,5 @@
 use crate::release::Effects;
+use crate::store::{Credential, Profile, Store};
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
@@ -80,13 +81,59 @@ impl std::fmt::Display for Rejected {
 }
 impl std::error::Error for Rejected {}
 
-pub struct Drova<'a> {
-    pub base: &'a Url,
-    pub http: &'a Client,
-    pub token: String,
-    pub effects: Effects,
+#[derive(Debug)]
+enum RenewalFailure {
+    Unconfirmed,
+    Denied,
 }
-impl Drova<'_> {
+
+impl std::fmt::Display for RenewalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unconfirmed => "Drova renewal unconfirmed",
+            Self::Denied => "Drova renewal denied",
+        })
+    }
+}
+impl std::error::Error for RenewalFailure {}
+
+pub fn needs_token(error: &anyhow::Error) -> bool {
+    error.is::<RenewalFailure>()
+        || error
+            .downcast_ref::<Rejected>()
+            .is_some_and(|e| matches!(e.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
+}
+
+pub struct Drova<'a> {
+    base: &'a Url,
+    http: &'a Client,
+    pub token: String,
+    effects: Effects,
+    credential: Option<Credential<'a>>,
+    auth_blocked: Option<StatusCode>,
+}
+impl<'a> Drova<'a> {
+    // A user-supplied /token is provisional until the account is verified.
+    pub fn new(base: &'a Url, http: &'a Client, token: &str, effects: Effects) -> Self {
+        Self {
+            base,
+            http,
+            token: token.to_owned(),
+            effects,
+            credential: None,
+            auth_blocked: None,
+        }
+    }
+
+    pub fn bind(mut self, store: &'a Store, chat: i64, profile: &Profile) -> Result<Self> {
+        anyhow::ensure!(
+            profile.token.as_ref() == Some(&self.token),
+            "credential mismatch"
+        );
+        self.credential = Some(store.credential(chat, profile)?);
+        Ok(self)
+    }
+
     async fn transmit(
         &self,
         method: Method,
@@ -124,47 +171,97 @@ impl Drova<'_> {
         }
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid Drova response"))
     }
+    // A lost rotation response affects this credential only. Persist a guard
+    // before contacting Drova so another poll or restart cannot repeat the POST.
+    async fn renew(&mut self) -> Result<()> {
+        self.effects.check()?;
+        self.auth_blocked = Some(StatusCode::UNAUTHORIZED);
+        if let Some(binding) = &mut self.credential {
+            binding.pause(&self.token)?;
+        }
+        let response = self
+            .transmit(
+                Method::POST,
+                "/token-verifier/renewProxyToken",
+                &[],
+                Some(&json!({"proxy_token":self.token})),
+                false,
+            )
+            .await;
+        let response = response.context(RenewalFailure::Unconfirmed)?;
+        match response.status() {
+            StatusCode::TOO_MANY_REQUESTS => {
+                // A definite rate limit permits a later, independent attempt.
+                if let Some(binding) = &mut self.credential {
+                    binding.replace(&self.token)?;
+                }
+                self.auth_blocked = Some(StatusCode::TOO_MANY_REQUESTS);
+                return Err(Rejected(StatusCode::TOO_MANY_REQUESTS).into());
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                if let Some(binding) = &mut self.credential {
+                    binding.revoke()?;
+                }
+                return Err(Rejected(response.status()).into());
+            }
+            _ => {}
+        }
+        let body = Self::decode(response)
+            .await
+            .context(RenewalFailure::Unconfirmed)?;
+        // Drova also returns HTTP 200 on a rejected renewal. Never use the
+        // free-form message or let a conflicting token override the verdict.
+        match body.get("verificationStatus") {
+            None => {} // Legacy token-only response.
+            Some(status) if status == "success" => {}
+            Some(status) if status == "failed" => {
+                if let Some(binding) = &mut self.credential {
+                    binding.revoke()?;
+                }
+                return Err(RenewalFailure::Denied.into());
+            }
+            Some(_) => return Err(RenewalFailure::Unconfirmed.into()),
+        }
+        let next = body["proxyToken"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+            .context(RenewalFailure::Unconfirmed)?;
+        if let Some(binding) = &mut self.credential {
+            binding.replace(next)?;
+        }
+        self.token = next.to_owned();
+        self.auth_blocked = None;
+        Ok(())
+    }
+
     pub async fn read(&mut self, path: &str, query: &[(&str, &str)], auth: bool) -> Result<Value> {
-        let mut renewed = false;
+        if auth && let Some(status) = self.auth_blocked {
+            return Err(Rejected(status).into());
+        }
         for attempt in 0..3 {
             let response = self.transmit(Method::GET, path, query, None, auth).await;
             match response {
-                Ok(r)
-                    if r.status() == StatusCode::UNAUTHORIZED
-                        && auth
-                        && !renewed
-                        && attempt < 2 =>
-                {
-                    let body = self
-                        .mutation(
-                            Method::POST,
-                            "/token-verifier/renewProxyToken",
-                            &[],
-                            Some(&json!({"proxy_token":self.token})),
-                            false,
-                        )
-                        .await?;
-                    self.token = body["proxyToken"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .context("invalid renewal response")
-                        .inspect_err(|_| self.effects.ambiguous())?
-                        .to_owned();
-                    self.effects.renewing(true);
-                    renewed = true;
+                Ok(r) if r.status() == StatusCode::UNAUTHORIZED && auth => {
+                    drop(r);
+                    self.renew().await?;
+                    // Never re-enter the transport retry loop after renewal.
+                    let retry = self.transmit(Method::GET, path, query, None, true).await?;
+                    if retry.status() == StatusCode::UNAUTHORIZED {
+                        self.auth_blocked = Some(StatusCode::UNAUTHORIZED);
+                        if let Some(binding) = &mut self.credential {
+                            binding.revoke()?;
+                        }
+                    }
+                    return Self::decode(retry).await;
                 }
                 Ok(r)
                     if (r.status().is_server_error()
                         || r.status() == StatusCode::TOO_MANY_REQUESTS)
-                        && attempt < 2 =>
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
-                }
-                Err(_) if attempt < 2 => {
-                    tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
-                }
+                        && attempt < 2 => {}
+                Err(_) if attempt < 2 => {}
                 other => return Self::decode(other?).await,
             }
+            tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
         }
         bail!("Drova retry limit exceeded")
     }
@@ -174,18 +271,11 @@ impl Drova<'_> {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
-        self.mutation(method, path, &[], body, true).await
-    }
-    // The promocode endpoint is a GET, so HTTP method alone cannot select this guard.
-    async fn mutation(
-        &self,
-        method: Method,
-        path: &str,
-        query: &[(&str, &str)],
-        body: Option<&Value>,
-        auth: bool,
-    ) -> Result<Value> {
-        let result = match self.transmit(method, path, query, body, auth).await {
+        if let Some(status) = self.auth_blocked {
+            return Err(Rejected(status).into());
+        }
+        // Promocode issuance is a GET. All business writes keep the global guard.
+        let result = match self.transmit(method, path, &[], body, true).await {
             Ok(response) => Self::decode(response).await,
             Err(error) => Err(error),
         };

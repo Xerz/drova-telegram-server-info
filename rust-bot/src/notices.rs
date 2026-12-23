@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use drova_telegram_rust::{
     drova::{Session, Station},
-    store::{Notice, QueuedNotice},
+    store::{Notice, Profile, QueuedNotice, saved_game_selection},
     view::{self, Catalog, View, button, html},
 };
 use reqwest::{Client, StatusCode, redirect};
@@ -23,6 +23,26 @@ struct FeedPage {
     next_cursor: String,
     has_more: bool,
 }
+#[derive(Deserialize)]
+struct GameFeed {
+    games: Vec<Value>,
+    #[serde(default)]
+    objects: Vec<Value>,
+    #[serde(default)]
+    providers: std::collections::BTreeMap<String, ProviderStatus>,
+    catalog_updated_at: Option<String>,
+    checked_at: Option<String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ProviderStatus {
+    covered: u64,
+    total: u64,
+    unmapped: u64,
+    checked_at: Option<String>,
+    error_code: Option<String>,
+}
+
 impl Watcher {
     pub fn from_env() -> Result<Option<Self>> {
         let enabled = match std::env::var("GAME_UPDATES_ENABLED") {
@@ -78,19 +98,14 @@ impl Watcher {
             .await
             .map_err(|_| anyhow::anyhow!("watcher unavailable"))
     }
-    async fn games(&self) -> Result<Vec<Value>> {
+    async fn game_feed(&self) -> Result<GameFeed> {
         let r = self.get("/v2/games", &[]).await?;
         if !r.status().is_success() {
             bail!("watcher unavailable")
         }
-        let value: Value = r
-            .json()
+        r.json()
             .await
-            .map_err(|_| anyhow::anyhow!("invalid watcher catalog"))?;
-        Ok(value["games"]
-            .as_array()
-            .context("missing watcher games")?
-            .clone())
+            .map_err(|_| anyhow::anyhow!("invalid watcher catalog"))
     }
     async fn events_page(&self, cursor: Option<&str>) -> Result<WatcherPage> {
         let mut query = vec![("limit", "500")];
@@ -296,122 +311,120 @@ impl App {
                 }
             }
             "game_updates" | "game_mode" | "game_add" | "game_remove" => {
-                let Some(watcher) = self.watcher.as_ref() else {
-                    return Ok("Уведомления об обновлениях игр выключены в конфигурации.".into());
-                };
-                let games = watcher.games().await?;
-                let mut mode = self
-                    .store
-                    .notice(chat, "games")?
-                    .map(|s| s.mode)
-                    .unwrap_or_else(|| "off".into());
-                match cmd {
-                    "game_mode" if matches!(args, "off" | "all" | "all_supported" | "selected") => {
-                        if args != "selected" || !mode.starts_with("selected:") {
-                            mode = if args == "selected" {
-                                "selected:".into()
-                            } else {
-                                args.into()
-                            };
-                            self.store.set_notice(chat, "games", chat, &mode)?;
-                        }
-                    }
-                    "game_add" | "game_remove" if game_id(args) => {
-                        if !games.iter().any(|g| g["id"] == args)
-                            && !(cmd == "game_remove"
-                                && mode
-                                    .strip_prefix("selected:")
-                                    .is_some_and(|ids| ids.split(',').any(|id| id == args)))
-                        {
-                            return Ok("Игра не найдена в каталоге.".into());
-                        }
-                        let mut selected = mode
-                            .strip_prefix("selected:")
-                            .unwrap_or("")
-                            .split(',')
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect::<std::collections::BTreeSet<_>>();
-                        if cmd == "game_remove" {
-                            selected.remove(args);
-                        } else {
-                            selected.insert(args.into());
-                        }
-                        if selected.len() > 200 {
-                            return Ok("Лимит выбранных игр: 200.".into());
-                        }
-                        mode = if selected.is_empty() {
-                            "selected:".into()
-                        } else {
-                            format!(
-                                "selected:{}",
-                                selected.into_iter().collect::<Vec<_>>().join(",")
-                            )
-                        };
-                        self.store.set_notice(chat, "games", chat, &mode)?;
-                    }
-                    _ => {}
-                }
-                let term = if cmd == "game_updates" {
-                    args.to_lowercase()
-                } else {
-                    String::new()
-                };
-                let visible = games
-                    .iter()
-                    .filter(|g| {
-                        g["title"]
-                            .as_str()
-                            .is_some_and(|s| s.to_lowercase().contains(&term))
-                    })
-                    .collect::<Vec<_>>();
-                let page = page.min(visible.len().saturating_sub(1) / 12);
-                let mut rows = vec![vec![
-                    button("Все Steam", "um|c=all"),
-                    button("Все поддерживаемые", "um|c=all_supported"),
-                    button("Выбранные", "um|c=selected"),
-                    button("Выкл.", "um|c=off"),
-                ]];
-                for g in visible.iter().skip(12 * page).take(12) {
-                    if let Some(id) = g["id"].as_str().filter(|id| game_id(id)) {
-                        let on = mode
-                            .strip_prefix("selected:")
-                            .is_some_and(|v| v.split(',').any(|x| x == id));
-                        rows.push(vec![button(
-                            format!(
-                                "{}{}",
-                                if on { "✓ " } else { "+ " },
-                                g["title"].as_str().unwrap_or(id)
-                            ),
-                            format!("{}|g={id}", if on { "ur" } else { "ua" }),
-                        )]);
-                    }
-                }
-                let mut nav = vec![];
-                if page > 0 {
-                    nav.push(button("Назад", format!("up|p={}", page - 1)));
-                }
-                if (page + 1) * 12 < visible.len() {
-                    nav.push(button("Вперед", format!("up|p={}", page + 1)));
-                }
-                if !nav.is_empty() {
-                    rows.push(nav);
-                }
-                Ok(View {
-                    text: format!(
-                        "Обновления игр\nРежим: {}",
-                        match mode.as_str() {
-                            "off" => "выключено",
-                            "all" => "все Steam",
-                            "all_supported" => "все поддерживаемые",
-                            _ => "выбранные игры",
-                        }
-                    ),
-                    rows,
-                })
+                self.game_notice_command(
+                    chat,
+                    cmd,
+                    args,
+                    if cmd == "game_updates" { args } else { "" },
+                    page,
+                )
+                .await
             }
             _ => Ok("Настройка недоступна.".into()),
         }
+    }
+
+    pub(super) async fn game_notice_command(
+        &self,
+        chat: i64,
+        cmd: &str,
+        args: &str,
+        search: &str,
+        page: usize,
+    ) -> Result<View> {
+        let profile = self.store.profile(chat)?;
+        if profile.token.is_none() {
+            return Ok(view::NOT_CONNECTED.into());
+        }
+        let Some(watcher) = self.watcher.as_ref() else {
+            return Ok("Сервис уведомлений об обновлениях игр выключен оператором.".into());
+        };
+        let timezone = profile
+            .timezone
+            .as_deref()
+            .and_then(|tz| tz.parse().ok())
+            .unwrap_or_else(view::timezone);
+        let mut subscription = self.store.notice(chat, "games")?;
+        let selected = match saved_game_selection(subscription.as_ref()) {
+            Ok(choices) => choices,
+            Err(_) => {
+                return Ok(View {
+                    text: "Не удалось прочитать список выбранных игр. Изменения не внесены.".into(),
+                    rows: vec![vec![button("Обновить", format!("up|p={page}"))]],
+                });
+            }
+        };
+        let turning_off = cmd == "game_mode" && args == "off";
+        if turning_off {
+            let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+            self.store.set_game_mode(chat, "off", now)?;
+            subscription = self.store.notice(chat, "games")?;
+        }
+        let feed = watcher.game_feed().await.ok();
+        // Turning off alerts is local. Other mode changes and edits still
+        // require the catalogue for this response.
+        if let Some(feed) = &feed {
+            let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+            match cmd {
+                "game_mode" if matches!(args, "all" | "all_supported" | "selected") => {
+                    self.store.set_game_mode(chat, args, now)?;
+                }
+                "game_add" | "game_remove" if game_id(args) => {
+                    if !feed.games.iter().any(|g| g["id"] == args)
+                        && !(cmd == "game_remove" && selected.contains(args))
+                    {
+                        return Ok("Игра не найдена в каталоге.".into());
+                    }
+                    let mut cancel = Vec::new();
+                    if cmd == "game_remove"
+                        && selected.contains(args)
+                        && subscription
+                            .as_ref()
+                            .is_some_and(|s| s.mode.starts_with("selected:"))
+                    {
+                        for (key, body) in self.store.pending_game_events(chat)? {
+                            let Some(event) = GameDetails::from_queued(&body, &key) else {
+                                continue;
+                            };
+                            let cancel_event = if event.kind == "game" {
+                                event.id == args
+                            } else {
+                                feed.objects
+                                    .iter()
+                                    .find(|g| g["id"] == event.id)
+                                    .and_then(|g| g["related_games"].as_array())
+                                    .is_some_and(|related| {
+                                        related.iter().any(|g| g.as_str() == Some(args))
+                                            && related
+                                                .iter()
+                                                .all(|g| g.as_str().is_some_and(game_id))
+                                            && !related
+                                                .iter()
+                                                .filter_map(Value::as_str)
+                                                .any(|id| id != args && selected.contains(id))
+                                    })
+                            };
+                            if cancel_event {
+                                cancel.push(key);
+                            }
+                        }
+                    }
+                    let ids = [args.to_owned()].into_iter().collect();
+                    self.store
+                        .edit_game_selection(chat, &ids, cmd == "game_add", now, &cancel)?;
+                }
+                _ => {}
+            }
+            subscription = self.store.notice(chat, "games")?;
+        }
+        Ok(game_panel(
+            feed.as_ref(),
+            subscription.as_ref(),
+            search,
+            page,
+            Utc::now(),
+            timezone,
+        ))
     }
 
     async fn can_post(&self, owner: i64, channel: i64) -> bool {
@@ -447,6 +460,7 @@ impl App {
         let now = Utc::now().timestamp();
         let subscriptions = self.store.enabled_notices()?;
         let mut feedback = std::collections::BTreeMap::new();
+        let mut paused = std::collections::BTreeSet::new();
         for sub in &subscriptions {
             if self.telegram.effects.stop_notices() {
                 return Ok(());
@@ -500,7 +514,33 @@ impl App {
                 }
             } else {
                 if let std::collections::btree_map::Entry::Vacant(e) = feedback.entry(sub.chat) {
-                    e.insert(self.feedback(sub.chat).await.ok());
+                    let Ok(profile) = self.store.profile(sub.chat) else {
+                        paused.insert(sub.chat);
+                        e.insert(None);
+                        continue;
+                    };
+                    let snapshot = self.feedback(sub.chat, &profile).await.ok();
+                    let current = self.store.profile(sub.chat).ok();
+                    if !current
+                        .as_ref()
+                        .is_some_and(|p| p.owner == profile.owner && p.token.is_some())
+                    {
+                        paused.insert(sub.chat);
+                        if profile.token.is_some()
+                            && current
+                                .is_some_and(|p| p.owner == profile.owner && p.token.is_none())
+                        {
+                            // Only on the transition, never to the channel.
+                            let _ = self
+                                .telegram
+                                .send_html(sub.chat, crate::app::UNAUTHORIZED)
+                                .await;
+                            self.telegram.effects.check()?;
+                        }
+                        e.insert(None);
+                        continue;
+                    }
+                    e.insert(snapshot);
                 }
                 let Some(items) = feedback.get(&sub.chat).and_then(Option::as_ref) else {
                     continue;
@@ -510,7 +550,7 @@ impl App {
                     .ingest_feedback(sub.chat, &sub.kind, &messages, now)?;
             }
         }
-        let queue = self.store.outbox(now)?;
+        let queue = self.store.outbox_except_paused(now, &paused)?;
         let mut grouped = std::collections::BTreeMap::new();
         let mut blocked = std::collections::BTreeSet::new();
         for item in queue {
@@ -563,8 +603,9 @@ impl App {
             }
             let timezone = self
                 .store
-                .profile(items[0].chat)?
-                .timezone
+                .profile(items[0].chat)
+                .ok()
+                .and_then(|p| p.timezone)
                 .as_deref()
                 .and_then(|tz| tz.parse().ok())
                 .unwrap_or_else(view::timezone);
@@ -595,11 +636,10 @@ impl App {
         Ok(())
     }
 
-    async fn feedback(&self, chat: i64) -> Result<FeedbackSnapshot> {
-        let p = self.store.profile(chat)?;
+    async fn feedback(&self, chat: i64, p: &Profile) -> Result<FeedbackSnapshot> {
         let token = p.token.as_deref().context("not connected")?;
         let owner = p.owner.as_deref().context("missing owner")?;
-        let mut client = self.drova(token);
+        let mut client = self.drova(token).bind(&self.store, chat, p)?;
         let sessions = client.session_page(owner, None, 1000).await?;
         let mut ids = std::collections::BTreeSet::new();
         if sessions.iter().any(|session| {
@@ -620,7 +660,6 @@ impl App {
         } else {
             Catalog::new()
         };
-        self.save_renewed(chat, token, &client.token)?;
         let timezone = p
             .timezone
             .as_deref()
@@ -699,6 +738,218 @@ impl App {
             |event| event.rollback_html(),
         );
         Some((format!("{stream}:{seq}"), body))
+    }
+}
+
+fn panel_provider_name(provider: &str) -> &str {
+    match provider {
+        "steam" => "Steam",
+        "hoyo" => "HoYoverse",
+        "wuwa" => "WuWa",
+        "endfield" => "Endfield",
+        "battlenet" => "Battle.net",
+        "bsg" => "BSG",
+        "epic" => "Epic Games",
+        "wargaming" => "Wargaming",
+        "lesta" => "Lesta",
+        "nte" => "NTE",
+        "public" => "Публичный источник",
+        other => other,
+    }
+}
+
+fn game_panel(
+    feed: Option<&GameFeed>,
+    subscription: Option<&Notice>,
+    search: &str,
+    requested_page: usize,
+    now: DateTime<Utc>,
+    timezone: chrono_tz::Tz,
+) -> View {
+    const MODES: [(&str, &str); 4] = [
+        ("off", "Выключено"),
+        ("selected", "Выбранные игры"),
+        ("all", "Все Steam-игры"),
+        ("all_supported", "Все поддерживаемые игры"),
+    ];
+    let raw_mode = subscription.map(|s| s.mode.as_str()).unwrap_or("off");
+    let mode = if raw_mode.starts_with("selected:") {
+        "selected"
+    } else {
+        raw_mode
+    };
+    let selected = saved_game_selection(subscription).unwrap_or_default();
+    let mode_label = MODES
+        .iter()
+        .find(|(key, _)| *key == mode)
+        .map(|(_, label)| *label)
+        .unwrap_or("Выключено");
+    let mut lines = vec![
+        "<b>Обновления игр и лаунчеров</b>".to_owned(),
+        format!("Режим: {mode_label}"),
+        "Часовая сводка · игры и связанные лаунчеры".into(),
+        format!("Выбрано игр: {}", selected.len()),
+    ];
+    if subscription.is_some_and(|s| s.suspended) {
+        lines.push("Рассылка приостановлена.".into());
+    }
+    if mode == "off" {
+        lines.push("Отметьте игры и включите «Выбранные игры» или подпишитесь на все.".into());
+    }
+    let stale = |timestamp: Option<&str>| {
+        timestamp
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .is_none_or(|t| (now - t.with_timezone(&Utc)).num_seconds() > 900)
+    };
+    if let Some(feed) = feed {
+        let steam = feed
+            .games
+            .iter()
+            .filter(|g| g["provider"].as_str().unwrap_or("steam") == "steam");
+        let total = steam.clone().count();
+        let covered = steam
+            .filter(|g| g["buildid"].as_str().is_some() && g["error_code"].is_null())
+            .count();
+        lines.push(format!("Данные Steam: {covered} из {total} игр"));
+        for (name, status) in &feed.providers {
+            lines.push(format!(
+                "{}: {}/{} · без соответствия: {}{}{}",
+                html(&label(panel_provider_name(name), 50)),
+                status.covered,
+                status.total,
+                status.unmapped,
+                if stale(status.checked_at.as_deref()) {
+                    " · данные устарели"
+                } else {
+                    ""
+                },
+                if status.error_code.is_some() {
+                    " · есть ошибки"
+                } else {
+                    ""
+                },
+            ));
+        }
+        for (name, timestamp) in [
+            ("Каталог", feed.catalog_updated_at.as_deref()),
+            ("Последний обход", feed.checked_at.as_deref()),
+        ] {
+            if let Some(time) = timestamp.and_then(|t| DateTime::parse_from_rfc3339(t).ok()) {
+                lines.push(format!(
+                    "{name}: {}",
+                    time.with_timezone(&timezone).format("%Y-%m-%d %H:%M")
+                ));
+            }
+        }
+    }
+    if feed.is_none_or(|f| stale(f.checked_at.as_deref())) {
+        lines.push("Данные обновлений пока недоступны или устарели.".into());
+    }
+    let search = label(search, 100);
+    let query = search.to_lowercase();
+    let stale_games = feed
+        .map(|feed| {
+            selected
+                .iter()
+                .filter(|id| {
+                    !feed
+                        .games
+                        .iter()
+                        .any(|g| g["id"].as_str() == Some(id.as_str()))
+                })
+                .map(|id| {
+                    json!({"id": id, "title": id, "provider": id.split(':').next().unwrap_or(""),
+                "stale_selection": true})
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut games = feed
+        .into_iter()
+        .flat_map(|f| &f.games)
+        .chain(&stale_games)
+        .filter_map(|g| {
+            let id = g["id"].as_str().filter(|s| game_id(s))?;
+            let title = g["title"].as_str()?;
+            let key = title.to_lowercase();
+            key.contains(&query).then_some((key, id, title, g))
+        })
+        .collect::<Vec<_>>();
+    games.sort_by(|a, b| {
+        (!selected.contains(a.1), &a.0, a.1).cmp(&(!selected.contains(b.1), &b.0, b.1))
+    });
+    let pages = games.len().div_ceil(10).max(1);
+    let page = requested_page.min(pages - 1);
+    if !search.is_empty() {
+        lines.push(format!("Поиск: {}", html(&search)));
+    }
+    lines.push("Поиск: /game_updates название".into());
+    if feed.is_some() {
+        lines.push(format!("Страница {}/{}", page + 1, pages));
+        if games.is_empty() {
+            lines.push("Игры не найдены.".into());
+        }
+    }
+    let mut rows = vec![];
+    for (key, name) in MODES {
+        if key == "off" || feed.is_some() {
+            rows.push(vec![button(
+                format!("{}{name}", if key == mode { "✓ " } else { "" }),
+                format!("um|c={key}|p={page}"),
+            )]);
+        }
+    }
+    for (_, id, title, game) in games.iter().skip(10 * page).take(10) {
+        let on = selected.contains(*id);
+        let provider = game["provider"].as_str().unwrap_or("steam");
+        let mut suffix = format!(" · {}", label(panel_provider_name(provider), 18));
+        if matches!(provider, "wargaming" | "lesta" | "nte") {
+            suffix.push_str(" · экспериментально");
+        }
+        match game["coverage"].as_str() {
+            _ if game["stale_selection"] == true => suffix.push_str(" · нет в каталоге"),
+            Some("resources_only") => {
+                suffix.push_str(" · только ресурсы");
+                lines.push(format!(
+                    "{}: Отслеживаются только ресурсы",
+                    html(&label(title, 100))
+                ));
+            }
+            Some("launcher_only") => {
+                suffix.push_str(" · только BSG Launcher");
+                lines.push(format!(
+                    "{}: Отслеживается только BSG Launcher",
+                    html(&label(title, 100))
+                ));
+            }
+            _ if game["buildid"].as_str().is_none() || !game["error_code"].is_null() => {
+                suffix.push_str(" · нет данных");
+            }
+            _ => {}
+        }
+        // View::keyboard bounds captions to 55 characters. Reserve space for
+        // coverage/provider information rather than truncating those suffixes.
+        let title = label(title, 53usize.saturating_sub(suffix.chars().count()));
+        rows.push(vec![button(
+            format!("{}{title}{suffix}", if on { "✓ " } else { "＋ " }),
+            format!("{}|g={id}|p={page}", if on { "ur" } else { "ua" }),
+        )]);
+    }
+    let mut nav = vec![];
+    if page > 0 {
+        nav.push(button("Назад", format!("up|p={}", page - 1)));
+    }
+    if page + 1 < pages {
+        nav.push(button("Вперед", format!("up|p={}", page + 1)));
+    }
+    if !nav.is_empty() {
+        rows.push(nav);
+    }
+    let refresh = if feed.is_some() { page } else { requested_page };
+    rows.push(vec![button("Обновить", format!("up|p={refresh}"))]);
+    View {
+        text: lines.join("\n"),
+        rows,
     }
 }
 
@@ -1239,6 +1490,55 @@ mod tests {
                 "title": "Hub & Co", "version": "3", "related_games": ["public:alpha", "public:beta"]
             }),
         ]
+    }
+
+    #[test]
+    fn newly_added_games_do_not_accept_earlier_observations() -> Result<()> {
+        use drova_telegram_rust::store::Store;
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(
+            &dir.path().join("store.sqlite3"),
+            &fernet::Fernet::generate_key(),
+        )?;
+        db.connect(5, "owner", "fixture")?;
+        db.set_game_mode(5, "selected", 10.0)?;
+        db.edit_game_selection(
+            5,
+            &["public:alpha".into()].into_iter().collect(),
+            true,
+            12.0,
+            &[],
+        )?;
+        db.edit_game_selection(
+            5,
+            &["public:beta".into()].into_iter().collect(),
+            true,
+            30.0,
+            &[],
+        )?;
+        let mut game = json!({"stream_id":"fixture","seq":1,"id":"public:beta",
+            "kind":"game","provider":"public","title":"Fixture","version":"2",
+            "observed_at":"1970-01-01T00:00:20Z"});
+        let mut launcher = json!({"stream_id":"fixture","seq":2,"id":"public:hub",
+            "kind":"launcher","provider":"public","title":"Fixture","version":"2",
+            "related_games":["public:alpha","public:beta"],"observed_at":"1970-01-01T00:00:20Z"});
+        let sub = db.notice(5, "games")?.unwrap();
+        assert!(App::game_event(&game, &sub).is_none());
+        assert!(App::game_event(&launcher, &sub).is_some());
+        db.edit_game_selection(
+            5,
+            &["public:alpha".into()].into_iter().collect(),
+            false,
+            31.0,
+            &[],
+        )?;
+        let sub = db.notice(5, "games")?.unwrap();
+        assert!(App::game_event(&launcher, &sub).is_none());
+        game["observed_at"] = json!("1970-01-01T00:00:31Z");
+        launcher["observed_at"] = game["observed_at"].clone();
+        assert!(App::game_event(&game, &sub).is_some());
+        assert!(App::game_event(&launcher, &sub).is_some());
+        Ok(())
     }
 
     #[test]
