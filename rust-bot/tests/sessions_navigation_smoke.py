@@ -84,6 +84,7 @@ class Harness(http.server.ThreadingHTTPServer):
         self.update_number = 0
         self.message_number = 1000
         self.reject_next_edit = False
+        self.channel_can_post = True
         self.catalog_requests = 0
         self.catalog_unavailable = False
         self.station_failures = 0
@@ -309,7 +310,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif action == "getChat":
             result = {"id": -100123, "type": "channel", "title": "Синтетический канал"}
         elif action == "getChatMember":
-            result = {"status": "administrator", "can_post_messages": True}
+            result = {"status": "administrator", "can_post_messages": self.server.channel_can_post}
         elif action == "getUpdates":
             offset = args.get("offset", 0)
             self.server.acked.put(offset)
@@ -445,6 +446,89 @@ def exercise(server):
     station_menu_parity(server)
     direct_entry_cases(server)
     wizard_navigation(server)
+    feedback_transition(server)
+
+
+def feedback_state(server):
+    with closing(sqlite3.connect(server.db_path)) as db:
+        return db.execute(
+            "SELECT kind,target,mode,revision FROM notice_subscriptions "
+            "WHERE chat_id=? AND kind IN ('personal','channel') ORDER BY kind", (OWNER,),
+        ).fetchall()
+
+
+def feedback_transition(server):
+    personal = click(server, server.command("/feedback_notifications"), "Включить в личке")
+    channel = click(server, personal, "Канал отзывов")
+    for attempt in range(2):
+        assert "Канал не подключён" in channel["text"]
+        preview = wizard_preview(server, channel, "Подключить канал")
+        if attempt == 1:
+            before = feedback_state(server)
+            server.channel_can_post = False
+            denied = click(server, preview, "Включить публикацию")
+            assert "Не удалось проверить канал" in denied["text"], denied
+            assert feedback_state(server) == before
+            server.channel_can_post = True
+            preview = click(server, denied, "Назад")
+            assert "Подключение канала отзывов" in preview["text"]
+            assert feedback_state(server) == before
+        enabled = click(server, preview, "Включить публикацию")
+        before = feedback_state(server)
+        until_processed(server, server.callback(preview, "Включить публикацию"))
+        assert server.output.empty() and feedback_state(server) == before
+        fresh = server.command("/feedback_channel")
+        assert "Синтетический канал" in fresh["text"] and "Сейчас: включены" in fresh["text"]
+        assert enabled["text"] == fresh["text"], "Stale channel panel after confirmation"
+        if attempt == 0:
+            personal = click(server, enabled, "Назад")
+            assert "Канал: Синтетический канал · включены" in personal["text"]
+            assert "Сейчас: включены" in personal["text"]
+            assert feedback_state(server) == before
+            enabled = click(server, personal, "Канал отзывов")
+            assert feedback_state(server) == before
+        disabled = click(server, enabled, "Выключить в канале")
+        assert "Сейчас: выключены" in disabled["text"]
+        before = feedback_state(server)
+        # Another message still has the old channel revision; neither its stale
+        # action nor Back from the error may change bindings or personal settings.
+        stale = click(server, fresh, "Отключить канал")
+        assert "Состояние уже изменилось" in stale["text"], stale
+        assert feedback_state(server) == before
+        restored = click(server, stale, "Назад")
+        assert "Сейчас: выключены" in restored["text"], restored
+        assert feedback_state(server) == before
+        server.channel_can_post = False
+        denied = click(server, disabled, "Включить в канале")
+        assert "Публикация недоступна" in denied["text"], denied
+        assert feedback_state(server) == before
+        server.channel_can_post = True
+        disabled = click(server, denied, "Назад")
+        assert "Сейчас: выключены" in disabled["text"] and feedback_state(server) == before
+        # Re-enable from the restored panel, then disconnect with the new revision.
+        enabled = click(server, disabled, "Включить в канале")
+        assert "Сейчас: включены" in enabled["text"]
+        channel = click(server, enabled, "Отключить канал")
+    assert "Канал не подключён" in channel["text"]
+    before = feedback_state(server)
+    personal = click(server, channel, "Назад")
+    assert "Канал: не подключён" in personal["text"]
+    assert feedback_state(server) == before
+    # The explicit numeric command binds once in disabled mode. Navigate away
+    # and back via a different message, after changing the live settings.
+    direct = server.command("/feedback_channel -100123")
+    assert "Сейчас: выключены" in direct["text"]
+    live = click(server, direct, "Включить в канале")
+    assert "Сейчас: включены" in live["text"]
+    before = feedback_state(server)
+    fresh_personal = click(server, live, "Назад")
+    assert "Канал: Синтетический канал · включены" in fresh_personal["text"]
+    assert feedback_state(server) == before
+    fresh_personal = click(server, fresh_personal, "Выключить в личке")
+    channel = click(server, fresh_personal, "Канал отзывов")
+    channel = click(server, channel, "Отключить канал")
+    personal = click(server, channel, "Назад")
+    assert "Сейчас: выключены" in personal["text"] and "Канал: не подключён" in personal["text"]
 
 
 def remaining_menu_parity(server):
@@ -934,6 +1018,7 @@ def denied_account_after_restart(server):
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory, Harness() as server:
+        server.db_path = Path(directory) / "data/test.sqlite3"
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         fixtures = json.loads(subprocess.check_output([
