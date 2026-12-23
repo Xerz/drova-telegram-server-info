@@ -709,11 +709,12 @@ impl App {
             ),
         };
         let mut layout = layout;
-        let (text, html, index, count) = if matches!(screen, Screen::Read("current", _)) {
-            current_inline_text(&output.text, text_page)
-        } else {
-            inline_text(&output.text, text_page)
-        };
+        let (text, html, index, count) =
+            if matches!(screen, Screen::Read("current" | "promocodes", _)) {
+                current_inline_text(&output.text, text_page)
+            } else {
+                inline_text(&output.text, text_page)
+            };
         let mut text_nav = vec![];
         if index > 0 {
             text_nav.push(("← Текст".into(), Action::TextPage(index - 1)));
@@ -824,15 +825,15 @@ impl App {
             if *cmd == "account_menu" {
                 rows = vec![
                     vec![(
-                        "Баланс минут".into(),
+                        "Баланс и выплаты".into(),
                         Action::Open(Screen::Read("account", String::new())),
                     )],
                     vec![(
-                        "Статистика".into(),
+                        "Статистика использования".into(),
                         Action::Open(Screen::Read("usage", String::new())),
                     )],
                     vec![(
-                        "Промокоды".into(),
+                        "Неактивированные промокоды".into(),
                         Action::Open(Screen::Read("promocodes", String::new())),
                     )],
                     vec![(
