@@ -39,7 +39,7 @@ week and month. Redacted income values are ignored.
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | `GET` | `/accounting/myaccount` | Yes | Validates token and returns account. |
-| `POST` | `/token-verifier/renewProxyToken` | No | Body `{"proxy_token": token}`; returns `proxyToken`. |
+| `POST` | `/token-verifier/renewProxyToken` | No | Body `{"proxy_token": token}`. Check the JSON result even on HTTP 200. |
 | `GET` | `/product-manager/product/listfull2` | No | Full public product catalog. |
 | `GET` | `/server-manager/servers` | Yes | Query `user_id`. |
 | `GET` | `/session-manager/sessions` | Yes | Query `merchant_id`, `server_id`, `limit` as needed. |
@@ -65,11 +65,30 @@ Feedback polling requests account sessions with explicit `limit=1000`. `score` i
 optional; only actual integer values 1..5 are retained. Invalid scores must not reject
 otherwise valid session pages. See `feedback-notifications.md` for coverage limits.
 
-- On HTTP 401 for an authenticated request, call `renew_token`.
-- If renewal returns a token, persist it before retrying.
-- Retry original request exactly once.
-- If retry fails with 401, raise `DrovaUnauthorized`.
-- Never log old or new token.
+- A 401 on an authenticated read permits one renewal. For an existing profile,
+  bind the renewal to this chat, owner and exact encrypted credential. Persist
+  the new token before retrying the original GET exactly once, including when
+  the retry times out or returns a server error. A stale renewal must not retry
+  with or overwrite another credential.
+- A new token supplied via `/token` is provisional until the account is verified.
+  A rejected or ambiguous candidate must leave the existing profile intact.
+- Drova can reject renewal with HTTP 200 and `verificationStatus: "failed"`.
+  This is a definitive rejection. Remove the stored secret for that credential,
+  even if a conflicting `proxyToken` is present. Never retry the read in this
+  case. Do not match on or forward the provider's free-form `message`.
+  Success carries `verificationStatus: "success"` and a nonempty string
+  `proxyToken`. Continue accepting a usable token without a status for
+  compatibility. A present but unrecognized status or success without a
+  usable token is ambiguous. Ignore unrelated metadata.
+- A definitive renewal rejection or a second 401 disables this credential.
+  A lost, malformed or ambiguous renewal response must also prevent automatic
+  reuse, including after a restart. Keep the prior credential encrypted in that
+  case. Ordinary read failures and rate limiting do not revoke access.
+- Limit that failure to the affected profile. Ask the owner to reconnect via
+  `/token` in the private chat, never in the feedback channel. Do not retry
+  an uncertain renewal POST. Uncertain Telegram deliveries and Drova business
+  writes still block automatic restart and release.
+- Never log old or new tokens.
 
 ## HTTP Policy
 

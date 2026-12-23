@@ -78,7 +78,10 @@ pub fn picker(stations: &[Station], page: usize, management: bool, for_sessions:
     };
     for s in stations.iter().skip(8 * page).take(8) {
         if s.uuid.len() <= 58 {
-            rows.push(vec![button(s.name.clone(), format!("{code}|s={}", s.uuid))]);
+            rows.push(vec![button(
+                station_display_name(s),
+                format!("{code}|s={}", s.uuid),
+            )]);
         }
     }
     let action = if management {
@@ -99,7 +102,21 @@ pub fn picker(stations: &[Station], page: usize, management: bool, for_sessions:
         rows.push(nav);
     }
     View {
-        text: "Выберите станцию:".to_owned(),
+        text: if management {
+            format!(
+                "Управление станциями · стр. {}/{}\nВыберите станцию:",
+                page + 1,
+                stations.len().div_ceil(8).max(1)
+            )
+        } else if for_sessions {
+            format!(
+                "Выберите станцию для сессий · стр. {}/{}",
+                page + 1,
+                stations.len().div_ceil(8).max(1)
+            )
+        } else {
+            "Выберите станцию:".to_owned()
+        },
         rows,
     }
 }
@@ -130,9 +147,9 @@ pub fn title<'a>(s: &'a Session, catalog: &'a Catalog) -> &'a str {
         .or(s.product_id.as_deref())
         .unwrap_or("Игра неизвестна")
 }
-fn current_station_label(station: &Station) -> String {
+pub fn station_display_name(station: &Station) -> String {
     let published = station.published == Some(true);
-    let mut label = html(&station.name);
+    let mut label = station.name.clone();
     if !published {
         label.push_str(" · скрыта");
     }
@@ -140,7 +157,7 @@ fn current_station_label(station: &Station) -> String {
         && !matches!(station.status.as_str(), "LISTEN" | "HANDSHAKE" | "BUSY")
     {
         label.push_str(" · ");
-        label.push_str(&html(&station.status));
+        label.push_str(&station.status);
     }
     if station
         .groups_list
@@ -180,7 +197,7 @@ pub fn current_row_renderer(
         };
         let mut line = format!(
             "{index}. {marker}{icons} {} · {last}",
-            current_station_label(station)
+            html(&station_display_name(station))
         )
         .replace(['\r', '\n'], " ");
         // Telegram forbids code entities nested inside these styles. All row content
@@ -209,40 +226,18 @@ fn current_session_label(
     let mut label = html(title.map_or("Неизвестная игра", String::as_str));
     let mut icons = String::new();
     let billing = session.billing_type.as_deref().unwrap_or("").to_lowercase();
-    let mut status = session.status.as_deref().unwrap_or("").to_lowercase();
-    if status.is_empty() && session.finished_on.is_none() {
-        status = "active".into();
-    }
+    let status = session_status(session);
     if !billing.is_empty() {
-        let icon = match billing.as_str() {
-            "trial" => "🧪",
-            "prepaid" => "💳",
-            "subscription" => "🔁",
-            _ => "💰",
-        };
+        let icon = billing_icon(&billing);
         icons.push_str(&format!(" {icon}"));
         label.push_str(&format!(" · {}", html(&billing)));
     }
     if !status.is_empty() {
-        let icon = match status.as_str() {
-            "active" => "🟢",
-            "finished" => "✅",
-            "aborted" => "⛔",
-            _ => "ℹ️",
-        };
+        let icon = status_icon(&status);
         icons.push_str(&format!(" {icon}"));
         label.push_str(&format!(" · {}", html(&status)));
     }
-    let elapsed = duration(session, now);
-    let minutes = elapsed / 60 % 60;
-    let hours = elapsed / 3600 % 24;
-    let days = elapsed / 86400;
-    let span = match elapsed {
-        0..=59 => format!("{elapsed} сек"),
-        60..=3599 => format!("{minutes} мин"),
-        3600..=86399 => format!("{hours} ч {minutes} мин"),
-        _ => format!("{days} д {hours} ч {minutes} мин"),
-    };
+    let span = session_duration_label(session, now);
     label.push_str(&format!(
         " · {} · {span}",
         local_time(session.created_on, timezone, "%H:%M")
@@ -266,6 +261,238 @@ fn current_session_label(
         label.push_str(&format!(" · {}", card_field(&suffix, 43)));
     }
     (icons, label, status == "active")
+}
+
+pub fn station_endpoints(station: &Station, entries: &[Value]) -> String {
+    use std::net::IpAddr;
+    let geo = crate::geoip::GeoIp::configured();
+    let mut external = Vec::new();
+    let mut internal = Vec::new();
+    for row in entries {
+        let address = ["ip", "address", "host", "endpoint"]
+            .into_iter()
+            .find_map(|k| row[k].as_str());
+        let ip = address.and_then(|v| v.parse::<IpAddr>().ok());
+        let is_internal = row["externally_routable"]
+            .as_bool()
+            .map(|r| !r)
+            .unwrap_or_else(|| matches!(ip, Some(IpAddr::V4(v4)) if v4.is_private()));
+        let port = row["base_port"]
+            .as_u64()
+            .filter(|v| *v <= 65535)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "—".into());
+        let mut line = match ip {
+            Some(IpAddr::V6(v6)) => format!("[{v6}]:{port}"),
+            Some(IpAddr::V4(v4)) => format!("{v4}:{port}"),
+            None => format!("IP неизвестен:{port}"),
+        };
+        if let Some(ip) = ip {
+            let (city, provider) = geo.names(ip);
+            let mut labels = [city, provider]
+                .into_iter()
+                .flatten()
+                .map(html)
+                .collect::<Vec<_>>();
+            if let (Some(lat), Some(lon), Some((peer_lat, peer_lon))) =
+                (station.latitude, station.longitude, geo.coordinates(ip))
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
+            {
+                let d_lat = (peer_lat - lat).to_radians();
+                let d_lon = (peer_lon - lon).to_radians();
+                let a = (d_lat / 2.0).sin().powi(2)
+                    + lat.to_radians().cos()
+                        * peer_lat.to_radians().cos()
+                        * (d_lon / 2.0).sin().powi(2);
+                let km = 2.0 * 6371.0 * a.clamp(0.0, 1.0).sqrt().asin();
+                labels.push(format!("{km:.0} км"));
+            }
+            if !labels.is_empty() {
+                line.push_str(&format!(" · {}", labels.join(", ")));
+            }
+        }
+        if is_internal {
+            internal.push(line);
+        } else {
+            external.push(line);
+        }
+    }
+    let mut lines = vec![html(&station_display_name(station))];
+    if let Some(city) = station.city_name.as_ref().filter(|v| !v.is_empty()) {
+        lines.push(html(city));
+    }
+    if external.is_empty() && internal.is_empty() {
+        lines.push("Endpoints не найдены.".into());
+    }
+    if !external.is_empty() {
+        lines.push("Внешние:".into());
+        lines.extend(external);
+    }
+    if !internal.is_empty() {
+        lines.push("Внутренние:".into());
+        lines.extend(internal);
+    }
+    lines.join("\n")
+}
+
+fn session_status(session: &Session) -> String {
+    let status = session.status.as_deref().unwrap_or("").to_lowercase();
+    if status.is_empty() && session.finished_on.is_none() {
+        "active".into()
+    } else {
+        status
+    }
+}
+
+fn billing_icon(billing: &str) -> &'static str {
+    match billing {
+        "trial" => "🧪",
+        "prepaid" => "💳",
+        "subscription" => "🔁",
+        _ => "💰",
+    }
+}
+
+fn status_icon(status: &str) -> &'static str {
+    match status {
+        "active" => "🟢",
+        "finished" => "✅",
+        "aborted" => "⛔",
+        _ => "ℹ️",
+    }
+}
+
+fn session_duration_label(session: &Session, now: i64) -> String {
+    let elapsed = duration(session, now);
+    let minutes = elapsed / 60 % 60;
+    let hours = elapsed / 3600 % 24;
+    let days = elapsed / 86400;
+    match elapsed {
+        0..=59 => format!("{elapsed} сек"),
+        60..=3599 => format!("{minutes} мин"),
+        3600..=86399 => format!("{hours} ч {minutes} мин"),
+        _ => format!("{days} д {hours} ч {minutes} мин"),
+    }
+}
+
+pub fn station_latest_session(
+    session: Option<&Session>,
+    failed: bool,
+    catalog: &Catalog,
+    timezone: chrono_tz::Tz,
+    now: i64,
+) -> String {
+    if failed {
+        return "ошибка загрузки последней сессии".into();
+    }
+    let Some(session) = session else {
+        return "нет сессий".into();
+    };
+    let title = session.product_id.as_ref().and_then(|id| catalog.get(id));
+    let billing = session.billing_type.as_deref().unwrap_or("").to_lowercase();
+    let status = session_status(session);
+    let mut meta = Vec::new();
+    if !billing.is_empty() {
+        meta.push(format!("{} {}", billing_icon(&billing), html(&billing)));
+    }
+    if !status.is_empty() {
+        meta.push(format!("{} {}", status_icon(&status), html(&status)));
+    }
+    let mut line = format!(
+        "<b>{}</b>",
+        card_field(title.map_or("Неизвестная игра", String::as_str), 300)
+    );
+    if !meta.is_empty() {
+        line.push_str(&format!(" · {}", meta.join(" ")));
+    }
+    line.push_str(&format!(
+        " · {} · {}",
+        local_time(session.created_on, timezone, "%H:%M"),
+        session_duration_label(session, now)
+    ));
+    if let Some(addr) = session
+        .creator_ip
+        .as_deref()
+        .and_then(|raw| raw.parse().ok())
+        && let (Some(city), _) = crate::geoip::GeoIp::configured().names(addr)
+    {
+        line.push_str(&format!(" · {}", card_field(city, 160)));
+    }
+    line
+}
+
+pub fn station_game_detail(station: &Station, product: &str, data: &Value, name: &str) -> String {
+    let flag = |key: &str, yes: &str, no: &str| match data[key].as_bool() {
+        Some(true) => yes.to_owned(),
+        Some(false) => no.to_owned(),
+        None => "неизвестно".to_owned(),
+    };
+    let mut lines = vec![
+        format!("Игра на станции {}", card_field(&station.name, 250)),
+        format!("<b>{}</b>", card_field(name, 250)),
+        format!("Технический ID: <code>{}</code>", html(product)),
+        format!(
+            "Статус: {} · {} · {}",
+            flag("enabled", "включена", "отключена"),
+            flag("published", "опубликована", "не опубликована"),
+            flag("available", "доступна", "недоступна")
+        ),
+        String::new(),
+        "Параметры запуска по умолчанию".into(),
+    ];
+    let launch = |keys: [&str; 4]| {
+        ["Путь", "Рабочая папка", "Аргументы", "Доступные пути"]
+            .into_iter()
+            .zip(keys)
+            .filter_map(|(label, key)| {
+                data[key]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!("{label}: <code>{}</code>", card_field(v, 350)))
+            })
+            .collect::<Vec<_>>()
+    };
+    lines.extend(launch([
+        "defaultGamePath",
+        "defaultWorkPath",
+        "defaultArgs",
+        "defaultAllowedPaths",
+    ]));
+    lines.push(String::new());
+    let overrides = launch(["gamePath", "workPath", "args", "allowedPaths"]);
+    if overrides.is_empty() {
+        lines.push("Переопределения: нет".into());
+    } else {
+        lines.push("Переопределения".into());
+        lines.extend(overrides);
+    }
+    lines.join("\n")
+}
+
+pub fn server_source(station: &Station, name: &str, description: &str) -> String {
+    let mut escaped = String::new();
+    let mut units = 0;
+    let mut truncated = false;
+    for c in description.chars() {
+        let entity = html(c.encode_utf8(&mut [0; 4]));
+        let n = entity.encode_utf16().count();
+        if units + n > 3000 {
+            truncated = true;
+            break;
+        }
+        escaped.push_str(&entity);
+        units += n;
+    }
+    let mut text = format!(
+        "Исходник описания станции {}\nНазвание: <code>{}</code>\n\nОписание:\n<pre><code class=\"language-html\">{escaped}</code></pre>",
+        card_field(&station.name, 250),
+        card_field(name, 250)
+    );
+    if truncated {
+        text.push_str("\nОписание обрезано до безопасной длины сообщения.");
+    }
+    text
 }
 
 fn long_session(s: &Session, now: i64) -> bool {
@@ -582,6 +809,8 @@ mod session_card_tests {
             allow_desktop: None,
             disable_updates: None,
             city_name: None,
+            latitude: None,
+            longitude: None,
             groups_list: Vec::new(),
         }];
         let items = vec![item; 6];

@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use drova_telegram_rust::{
     drova::{Session, Station},
-    store::{Notice, QueuedNotice, saved_game_selection},
+    store::{Notice, Profile, QueuedNotice, saved_game_selection},
     view::{self, Catalog, View, button, html},
 };
 use reqwest::{Client, StatusCode, redirect};
@@ -28,11 +28,54 @@ struct GameFeed {
     games: Vec<Value>,
     #[serde(default)]
     objects: Vec<Value>,
+    #[serde(default, deserialize_with = "optional_product_map")]
     drova_product_map: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     providers: std::collections::BTreeMap<String, ProviderStatus>,
     catalog_updated_at: Option<String>,
     checked_at: Option<String>,
+}
+// A bad optional mapping disables bulk selection, not the ordinary watcher feed.
+fn optional_product_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
+impl GameFeed {
+    fn product_map(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<&std::collections::BTreeMap<String, String>> {
+        let map = self
+            .drova_product_map
+            .as_ref()
+            .context("missing watcher product mapping")?;
+        let catalog = self
+            .catalog_updated_at
+            .as_deref()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .context("missing watcher catalog timestamp")?;
+        if !(0..=7200).contains(&(now - catalog.with_timezone(&Utc)).num_seconds())
+            || map.is_empty()
+            || map.len() > 16_384
+        {
+            bail!("watcher mapping unavailable");
+        }
+        let active = self
+            .games
+            .iter()
+            .filter_map(|g| g["id"].as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        if map.iter().any(|(product, game)| {
+            drova_telegram_rust::drova::id(product).is_err()
+                || !game_id(game)
+                || !active.contains(game.as_str())
+        }) {
+            bail!("invalid watcher product mapping");
+        }
+        Ok(map)
+    }
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -221,68 +264,95 @@ impl App {
                 }
                 let personal_on = enabled(personal.as_ref());
                 let channel_on = enabled(channel.as_ref());
-                let text = format!(
-                    "Уведомления об отзывах\n\nПример: ⭐⭐⭐⭐☆\nХорошая сессия\n\nЛичка: {}.\nКанал: {}.\nПервые накопленные отзывы не отправляются.",
-                    if personal
-                        .as_ref()
-                        .is_some_and(|n| n.suspended && n.mode != "off")
-                    {
-                        "приостановлено"
-                    } else if personal_on {
-                        "включено"
-                    } else {
-                        "выключено"
-                    },
-                    channel
-                        .as_ref()
-                        .map(|n| {
-                            if n.suspended && n.mode != "off" {
-                                "приостановлено"
-                            } else if channel_on {
-                                "включено"
-                            } else {
-                                "выключено"
-                            }
-                        })
-                        .unwrap_or("не подключён")
-                );
-                let mut rows = vec![vec![button(
-                    if personal_on {
-                        "Выключить в личке"
-                    } else {
-                        "Включить в личке"
-                    },
-                    if personal_on { "fm|c=off" } else { "fm|c=on" },
-                )]];
-                if let Some(revision) = channel.as_ref().and_then(|dest| dest.revision.as_deref()) {
-                    rows.push(vec![
-                        button(
-                            if channel_on {
-                                "Выключить в канале"
-                            } else {
-                                "Включить в канале"
-                            },
-                            format!(
-                                "fcm|d={revision}|c={}",
-                                if channel_on { "off" } else { "on" }
-                            ),
-                        ),
-                        button("Отключить канал", format!("fcd|d={revision}")),
-                    ]);
-                    rows.push(vec![button("Сменить канал", "fcb")]);
+                let title = if let Some(dest) = channel.as_ref() {
+                    self.checked_channel(chat, dest.target)
+                        .await
+                        .map(|name| html(&label(&name, 255)))
+                        .unwrap_or_else(|| "Подключённый канал (название недоступно)".into())
                 } else {
-                    rows.push(vec![button("Подключить канал", "fcb")]);
-                }
-                Ok(View {
-                    text: if cmd == "feedback_channel" && args.is_empty() {
+                    "не подключён".into()
+                };
+                let state = |notice: Option<&Notice>| {
+                    if notice.is_some_and(|n| n.mode != "off" && n.suspended) {
+                        "приостановлены"
+                    } else if enabled(notice) {
+                        "включены"
+                    } else {
+                        "выключены"
+                    }
+                };
+                let recovery = |notice: Option<&Notice>| {
+                    if notice.is_some_and(|n| n.mode != "off" && n.suspended) {
+                        "\nПроверьте токен и права доставки, затем нажмите «Включить»."
+                    } else {
+                        ""
+                    }
+                };
+                let channel_screen = matches!(
+                    cmd,
+                    "feedback_channel" | "feedback_channel_mode" | "feedback_disconnect"
+                );
+                if channel_screen {
+                    let mut rows = Vec::new();
+                    let status = if let Some(revision) =
+                        channel.as_ref().and_then(|dest| dest.revision.as_deref())
+                    {
+                        rows.push(vec![
+                            button(
+                                if channel_on {
+                                    "Выключить в канале"
+                                } else {
+                                    "Включить в канале"
+                                },
+                                format!(
+                                    "fcm|d={revision}|c={}",
+                                    if channel_on { "off" } else { "on" }
+                                ),
+                            ),
+                            button("Отключить канал", format!("fcd|d={revision}")),
+                        ]);
+                        rows.push(vec![button("Сменить канал", "fcb")]);
                         format!(
-                            "{text}\n\nДобавьте бота администратором и отправьте /feedback_channel с ID канала."
+                            "{title}\nСейчас: {}{}",
+                            state(channel.as_ref()),
+                            recovery(channel.as_ref())
                         )
                     } else {
-                        text
-                    },
-                    rows,
-                })
+                        rows.push(vec![button("Подключить канал", "fcb")]);
+                        "Канал не подключён.".into()
+                    };
+                    Ok(View {
+                        text: format!(
+                            "<b>Канал отзывов</b>\n{status}\n\nВсе новые отзывы о наших станциях публикуются автоматически.\nРеакции можно включить в настройках канала.\n\n{}\n\nПервые накопленные отзывы не отправляются.",
+                            feedback_example(true)
+                        ),
+                        rows,
+                    })
+                } else {
+                    let channel_state = channel
+                        .as_ref()
+                        .map(|n| format!(" · {}", state(Some(n))))
+                        .unwrap_or_default();
+                    Ok(View {
+                        text: format!(
+                            "<b>Уведомления об отзывах</b>\nСейчас: {}\n\nНовые оценки и комментарии после сессий на всех ваших станциях.{}\n\nКанал: {title}{channel_state}\n\n{}\n\nПервые накопленные отзывы не отправляются.",
+                            state(personal.as_ref()),
+                            recovery(personal.as_ref()),
+                            feedback_example(false)
+                        ),
+                        rows: vec![
+                            vec![button(
+                                if personal_on {
+                                    "Выключить в личке"
+                                } else {
+                                    "Включить в личке"
+                                },
+                                if personal_on { "fm|c=off" } else { "fm|c=on" },
+                            )],
+                            vec![button("Канал отзывов", "fc")],
+                        ],
+                    })
+                }
             }
             "game_updates" | "game_mode" | "game_add" | "game_remove" | "game_bulk" => {
                 self.game_notice_command(
@@ -336,6 +406,7 @@ impl App {
         }
         let feed = watcher.game_feed().await.ok();
         let mut message = None;
+        let mut page = page;
         // Turning off alerts is local. Other mode changes and edits still
         // require the catalogue for this response.
         if let Some(feed) = &feed {
@@ -357,6 +428,8 @@ impl App {
                             .as_ref()
                             .is_some_and(|s| s.mode.starts_with("selected:"))
                     {
+                        let policy = subscription.as_ref().and_then(|s| s.game_policy.as_deref())
+                            .map(serde_json::from_str::<Value>).transpose()?;
                         for (key, body) in self.store.pending_game_events(chat)? {
                             let Some(event) = GameDetails::from_queued(&body, &key) else {
                                 continue;
@@ -376,7 +449,14 @@ impl App {
                                             && !related
                                                 .iter()
                                                 .filter_map(Value::as_str)
-                                                .any(|id| id != args && selected.contains(id))
+                                                .any(|id| {
+                                                    id != args && selected.contains(id)
+                                                        && policy.as_ref().is_none_or(|p| {
+                                                            p["selected"][id].as_f64().is_some_and(|since| {
+                                                                event.observed as f64 / 1000.0 > since
+                                                            })
+                                                        })
+                                                })
                                     })
                             };
                             if cancel_event {
@@ -392,7 +472,13 @@ impl App {
                     Ok(ids) => {
                         let now = Utc::now().timestamp_millis() as f64 / 1000.0;
                         let changed = self.store.edit_game_selection(chat, &ids, true, now, &[])?;
+                        if changed > 0 {
+                            page = 0;
+                        }
                         message = Some(format!("Добавлено игр: {changed}. Режим не изменён."));
+                    }
+                    Err(error) if drova_telegram_rust::drova::needs_token(&error) => {
+                        return Ok(crate::app::UNAUTHORIZED.into());
                     }
                     Err(_) => {
                         message = Some(
@@ -427,32 +513,11 @@ impl App {
         // The watcher maps catalog product UUIDs from the actual registered source
         // identities. Do not infer identity by title or query a private station via
         // the watcher. Missing/stale map is a failed snapshot, not an empty union.
-        let map = feed
-            .drova_product_map
-            .as_ref()
-            .context("missing watcher product mapping")?;
-        let catalog = feed
-            .catalog_updated_at
-            .as_deref()
-            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-            .context("missing watcher catalog timestamp")?;
-        if (Utc::now() - catalog.with_timezone(&Utc)).num_seconds() > 7200 || map.len() > 16_384 {
-            bail!("watcher mapping unavailable");
-        }
-        let active = feed
-            .games
-            .iter()
-            .filter_map(|g| g["id"].as_str())
-            .collect::<BTreeSet<_>>();
-        if map.iter().any(|(product, game)| {
-            id(product).is_err() || !game_id(game) || !active.contains(game.as_str())
-        }) {
-            bail!("invalid watcher product mapping");
-        }
+        let map = feed.product_map(Utc::now())?;
         let profile = self.store.profile(chat)?;
         let token = profile.token.as_deref().context("not connected")?;
         let owner = profile.owner.as_deref().context("missing merchant")?;
-        let mut client = self.drova(token);
+        let mut client = self.drova(token).bind(&self.store, chat, &profile)?;
         let deadline = Instant::now() + self.game_snapshot_budget;
         let result = async {
             id(owner)?;
@@ -521,9 +586,6 @@ impl App {
             Ok(games)
         }
         .await;
-        // A read may renew the token before a later request fails. Save a confirmed
-        // renewal even when the complete merchant snapshot is rejected.
-        self.save_renewed(chat, token, &client.token)?;
         result
     }
 
@@ -560,6 +622,7 @@ impl App {
         let now = Utc::now().timestamp();
         let subscriptions = self.store.enabled_notices()?;
         let mut feedback = std::collections::BTreeMap::new();
+        let mut paused = std::collections::BTreeSet::new();
         for sub in &subscriptions {
             if self.telegram.effects.stop_notices() {
                 return Ok(());
@@ -613,7 +676,33 @@ impl App {
                 }
             } else {
                 if let std::collections::btree_map::Entry::Vacant(e) = feedback.entry(sub.chat) {
-                    e.insert(self.feedback(sub.chat).await.ok());
+                    let Ok(profile) = self.store.profile(sub.chat) else {
+                        paused.insert(sub.chat);
+                        e.insert(None);
+                        continue;
+                    };
+                    let snapshot = self.feedback(sub.chat, &profile).await.ok();
+                    let current = self.store.profile(sub.chat).ok();
+                    if !current
+                        .as_ref()
+                        .is_some_and(|p| p.owner == profile.owner && p.token.is_some())
+                    {
+                        paused.insert(sub.chat);
+                        if profile.token.is_some()
+                            && current
+                                .is_some_and(|p| p.owner == profile.owner && p.token.is_none())
+                        {
+                            // Only on the transition, never to the channel.
+                            let _ = self
+                                .telegram
+                                .send_html(sub.chat, crate::app::UNAUTHORIZED)
+                                .await;
+                            self.telegram.effects.check()?;
+                        }
+                        e.insert(None);
+                        continue;
+                    }
+                    e.insert(snapshot);
                 }
                 let Some(items) = feedback.get(&sub.chat).and_then(Option::as_ref) else {
                     continue;
@@ -623,7 +712,7 @@ impl App {
                     .ingest_feedback(sub.chat, &sub.kind, &messages, now)?;
             }
         }
-        let queue = self.store.outbox(now)?;
+        let queue = self.store.outbox_except_paused(now, &paused)?;
         let mut grouped = std::collections::BTreeMap::new();
         let mut blocked = std::collections::BTreeSet::new();
         for item in queue {
@@ -676,8 +765,9 @@ impl App {
             }
             let timezone = self
                 .store
-                .profile(items[0].chat)?
-                .timezone
+                .profile(items[0].chat)
+                .ok()
+                .and_then(|p| p.timezone)
                 .as_deref()
                 .and_then(|tz| tz.parse().ok())
                 .unwrap_or_else(view::timezone);
@@ -708,11 +798,10 @@ impl App {
         Ok(())
     }
 
-    async fn feedback(&self, chat: i64) -> Result<FeedbackSnapshot> {
-        let p = self.store.profile(chat)?;
+    async fn feedback(&self, chat: i64, p: &Profile) -> Result<FeedbackSnapshot> {
         let token = p.token.as_deref().context("not connected")?;
         let owner = p.owner.as_deref().context("missing owner")?;
-        let mut client = self.drova(token);
+        let mut client = self.drova(token).bind(&self.store, chat, p)?;
         let sessions = client.session_page(owner, None, 1000).await?;
         let mut ids = std::collections::BTreeSet::new();
         if sessions.iter().any(|session| {
@@ -733,7 +822,6 @@ impl App {
         } else {
             Catalog::new()
         };
-        self.save_renewed(chat, token, &client.token)?;
         let timezone = p
             .timezone
             .as_deref()
@@ -923,6 +1011,9 @@ fn game_panel(
     if feed.is_none_or(|f| stale(f.checked_at.as_deref())) {
         lines.push("Данные обновлений пока недоступны или устарели.".into());
     }
+    if feed.is_some_and(|feed| feed.product_map(now).is_err()) {
+        lines.push("Список игр станций пока недоступен. Выбрать игры вручную можно ниже.".into());
+    }
     let search = label(search, 100);
     let query = search.to_lowercase();
     let stale_games = feed
@@ -977,7 +1068,7 @@ fn game_panel(
             )]);
         }
     }
-    if feed.is_some() {
+    if feed.is_some_and(|feed| feed.product_map(now).is_ok()) {
         rows.push(vec![button(
             "Добавить игры моих станций в выбранные",
             format!("ub|p={page}"),
@@ -1321,6 +1412,45 @@ struct FeedbackSnapshot {
     stations: Vec<Station>,
     products: Catalog,
     timezone: chrono_tz::Tz,
+}
+
+pub(crate) fn feedback_example(channel: bool) -> String {
+    let finish = 1767297600000i64;
+    let session = Session {
+        uuid: "demo".into(),
+        server_id: "demo".into(),
+        merchant_id: Some("demo".into()),
+        product_id: Some("demo".into()),
+        client_id: Some("demo-123456".into()),
+        creator_ip: None,
+        created_on: finish - 3600000,
+        finished_on: Some(finish),
+        billing_type: Some("subscription".into()),
+        status: Some("finished".into()),
+        score_text: Some("Спасибо за игру!".into()),
+        score: Some(3),
+    };
+    let snapshot = FeedbackSnapshot {
+        sessions: vec![session.clone()],
+        stations: vec![Station {
+            uuid: "demo".into(),
+            name: "Станция 1".into(),
+            status: "BUSY".into(),
+            published: Some(true),
+            allow_desktop: None,
+            disable_updates: None,
+            city_name: None,
+            latitude: None,
+            longitude: None,
+            groups_list: vec![],
+        }],
+        products: Catalog::from([("demo".into(), "Игра".into())]),
+        timezone: chrono_tz::Asia::Yekaterinburg,
+    };
+    format!(
+        "<b>Демонстрационный пример · вымышленные данные</b>\n\n{}",
+        snapshot.render(&session, finish, channel).join("\n")
+    )
 }
 
 fn is_review(session: &Session) -> bool {

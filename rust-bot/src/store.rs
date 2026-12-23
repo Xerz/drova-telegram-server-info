@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use fernet::Fernet;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +10,42 @@ pub struct Store {
     cipher: Fernet,
 }
 
+// Keep the verified owner and subscription keys. The encrypted tag is not a
+// legal HTTP header, including for a pre-upgrade binary after a rollback.
+const PAUSED: &str = "\0drova:reauth:v1\0";
+
+pub(crate) struct Credential<'a> {
+    store: &'a Store,
+    chat: i64,
+    owner: String,
+    sealed: String,
+}
+
+impl Credential<'_> {
+    // The compare-and-swap also detects re-login with the same plaintext.
+    pub(crate) fn replace(&mut self, value: &str) -> Result<()> {
+        let next = self.store.cipher.encrypt(value.as_bytes());
+        let changed = self.store.connection.execute(
+            "UPDATE profiles SET encrypted_token=?
+             WHERE chat_id=? AND owner=? AND encrypted_token=?",
+            params![next, self.chat, self.owner, self.sealed],
+        )?;
+        anyhow::ensure!(changed == 1, "credential changed during renewal");
+        self.sealed = next;
+        Ok(())
+    }
+
+    pub(crate) fn pause(&mut self, old: &str) -> Result<()> {
+        self.replace(&format!("{PAUSED}{old}"))
+    }
+
+    pub(crate) fn revoke(&mut self) -> Result<()> {
+        self.replace(PAUSED)
+    }
+}
+
 pub struct Profile {
+    sealed: Option<String>,
     pub token: Option<String>,
     pub limit: u32,
     pub owner: Option<String>,
@@ -19,6 +55,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            sealed: None,
             token: None,
             limit: 5,
             owner: None,
@@ -162,15 +199,18 @@ impl Store {
             return Ok(Profile::default());
         };
         let token = cipher
+            .as_deref()
             .map(|token| -> Result<_> {
                 let bytes = self
                     .cipher
-                    .decrypt(&token)
+                    .decrypt(token)
                     .map_err(|_| anyhow::anyhow!("could not decrypt stored token"))?;
                 Ok(String::from_utf8(bytes)?)
             })
-            .transpose()?;
+            .transpose()?
+            .filter(|value| !value.starts_with(PAUSED));
         Ok(Profile {
+            sealed: cipher,
             token,
             owner,
             station,
@@ -179,27 +219,47 @@ impl Store {
         })
     }
     pub fn connect(&self, chat: i64, owner: &str, token: &str) -> Result<()> {
-        if token.is_empty() || owner.is_empty() {
+        if token.is_empty() || token.contains('\0') || owner.is_empty() {
             bail!("empty account or token")
         }
+        let encrypted = self.cipher.encrypt(token.as_bytes());
         let tx = self.connection.unchecked_transaction()?;
-        tx.execute("DELETE FROM notice_subscriptions WHERE chat_id=?", [chat])?;
-        tx.execute(
-            "INSERT INTO profiles(chat_id,owner,encrypted_token) VALUES(?,?,?)
-             ON CONFLICT(chat_id) DO UPDATE SET owner=excluded.owner, encrypted_token=excluded.encrypted_token, station=NULL",
-            params![chat,owner,self.cipher.encrypt(token.as_bytes())])?;
+        let same_owner = tx.execute(
+            "UPDATE profiles SET encrypted_token=? WHERE chat_id=? AND owner=?",
+            params![encrypted, chat, owner],
+        )?;
+        if same_owner == 1 {
+            // Invalidate old feedback controls without lifting Telegram suspensions.
+            tx.execute(
+                "UPDATE notice_subscriptions SET revision='r'||lower(hex(randomblob(8)))
+                 WHERE chat_id=? AND kind IN ('personal','channel')",
+                [chat],
+            )?;
+        } else {
+            tx.execute("DELETE FROM notice_subscriptions WHERE chat_id=?", [chat])?;
+            tx.execute(
+                "INSERT INTO profiles(chat_id,owner,encrypted_token) VALUES(?,?,?)
+                 ON CONFLICT(chat_id) DO UPDATE SET owner=excluded.owner,
+                    encrypted_token=excluded.encrypted_token, station=NULL",
+                params![chat, owner, encrypted],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
-    pub fn renew(&self, chat: i64, old: &str, token: &str) -> Result<()> {
-        if self.profile(chat)?.token.as_deref() == Some(old) {
-            self.connection.execute(
-                "UPDATE profiles SET encrypted_token=? WHERE chat_id=?",
-                params![self.cipher.encrypt(token.as_bytes()), chat],
-            )?;
-        }
-        Ok(())
+    pub(crate) fn credential(&self, chat: i64, profile: &Profile) -> Result<Credential<'_>> {
+        anyhow::ensure!(profile.token.is_some(), "not connected");
+        Ok(Credential {
+            store: self,
+            chat,
+            owner: profile.owner.clone().context("missing owner")?,
+            sealed: profile
+                .sealed
+                .clone()
+                .context("missing stored credential")?,
+        })
     }
+
     pub fn limit(&self, chat: i64, limit: u32) -> Result<()> {
         if !(1..=100).contains(&limit) {
             bail!("invalid session limit")
@@ -640,10 +700,20 @@ impl Store {
         Ok(())
     }
     pub fn outbox(&self, now: i64) -> Result<Vec<QueuedNotice>> {
+        self.outbox_except_paused(now, &BTreeSet::new())
+    }
+
+    // Exclude paused feedback before LIMIT so it cannot starve other chats.
+    pub fn outbox_except_paused(
+        &self,
+        now: i64,
+        paused: &BTreeSet<i64>,
+    ) -> Result<Vec<QueuedNotice>> {
         let mut stmt = self.connection.prepare(
             "SELECT e.chat_id,e.kind,s.target,e.event_key,e.body,e.exact,e.attempts
             FROM notice_events e JOIN notice_subscriptions s USING(chat_id,kind)
             WHERE e.body IS NOT NULL AND s.mode!='off' AND s.suspended=0 AND e.due<=?
+            AND (e.kind='games' OR e.chat_id NOT IN (SELECT value FROM json_each(?)))
             AND NOT EXISTS (
                SELECT 1 FROM notice_events pre WHERE pre.chat_id=e.chat_id AND pre.kind=e.kind
                  AND pre.body IS NOT NULL AND pre.exact=1 AND (e.exact=0 OR pre.rowid<e.rowid)
@@ -651,7 +721,7 @@ impl Store {
             ORDER BY e.due,e.rowid LIMIT 100",
         )?;
         Ok(stmt
-            .query_map([now], |r| {
+            .query_map(params![now, serde_json::to_string(paused)?], |r| {
                 Ok(QueuedNotice {
                     chat: r.get(0)?,
                     kind: r.get(1)?,
@@ -714,6 +784,68 @@ impl Store {
         if changed != 1 {
             bail!("notice acknowledgement was not recorded");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn only_ambiguous_rotation_retains_the_encrypted_old_secret() -> Result<()> {
+        let dir = tempdir()?;
+        let key = Fernet::generate_key();
+        let db = Store::open(&dir.path().join("profiles.db"), &key)?;
+        db.connect(1, "same", "original")?;
+        let mut credential = db.credential(1, &db.profile(1)?)?;
+        credential.pause("original")?;
+        let paused = db.profile(1)?;
+        assert!(paused.token.is_none());
+        assert_eq!(
+            db.cipher.decrypt(&paused.sealed.unwrap()).unwrap(),
+            format!("{PAUSED}original").as_bytes()
+        );
+        credential.revoke()?;
+        let revoked = db.profile(1)?;
+        assert!(revoked.token.is_none());
+        assert_eq!(revoked.owner.as_deref(), Some("same"));
+        assert_eq!(
+            db.cipher.decrypt(&revoked.sealed.unwrap()).unwrap(),
+            PAUSED.as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_refresh_cannot_overwrite_reconnect_logout_or_another_refresh() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("profiles.db");
+        let key = Fernet::generate_key();
+        let db = Store::open(&path, &key)?;
+        db.connect(1, "same", "original")?;
+        let profile = db.profile(1)?;
+        let mut stale = db.credential(1, &profile)?;
+        let mut active = db.credential(1, &profile)?;
+        active.pause("original")?;
+        assert!(stale.pause("original").is_err());
+        let reopened = Store::open(&path, &key)?;
+        let paused = reopened.profile(1)?;
+        assert!(paused.token.is_none());
+        assert_eq!(paused.owner.as_deref(), Some("same"));
+        reopened.connect(1, "same", "original")?;
+        assert!(active.replace("late").is_err());
+        assert!(stale.replace("late").is_err());
+        let mut second = db.credential(1, &db.profile(1)?)?;
+        second.pause("original")?;
+        second.replace("new")?;
+        second.pause("new")?;
+        second.replace("newer")?;
+        assert_eq!(reopened.profile(1)?.token.as_deref(), Some("newer"));
+        reopened.logout(1)?;
+        assert!(second.replace("late").is_err());
+        assert!(db.profile(1)?.owner.is_none());
         Ok(())
     }
 }

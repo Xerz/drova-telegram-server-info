@@ -4,11 +4,13 @@ import http.server
 import json
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import urllib.parse
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -38,6 +40,34 @@ def fixture_sessions():
     return rows
 
 
+def fixture_promo(index):
+    start = int(START.timestamp() * 1000)
+    return {
+        "id": index, "promocode": f"SYNTHETIC<{index}>&", "merchant_id": "test-owner",
+        "created_on": start, "expired_on": start + 24 * 60 * 60 * 1000,
+        "expired": False, "playtime_msecs": 3600000,
+    }
+
+
+def fixture_usage():
+    def stat(count, millis):
+        return {"sessionCount": count, "totalMsecs": millis}
+
+    return {
+        "todayStat": {"totalStat": stat(2, 3600000)},
+        "weekStat": {"totalStat": stat(12, 43200000)},
+        "monthStat": {
+            "totalStat": stat(1234, 540000000),
+            "perServerStats": {
+                "alpha": {"totalStat": stat(12, 7200000)},
+                "unknown-station": {"totalStat": stat(2, 3600000)},
+                "beta": {"totalStat": stat(5, 7200000)},
+            },
+            "perGameStats": {"game": stat(10, 3600000), "unknown-product": stat(1, 60000)},
+        },
+    }
+
+
 class Harness(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -54,12 +84,24 @@ class Harness(http.server.ThreadingHTTPServer):
         self.update_number = 0
         self.message_number = 1000
         self.reject_next_edit = False
+        self.channel_can_post = True
         self.catalog_requests = 0
         self.catalog_unavailable = False
         self.station_failures = 0
+        self.station_requests = 0
+        self.account_renew_once = False
+        self.account_tokens = []
+        self.account_renewals = 0
+        self.account_renewal_denied = False
+        self.session_unavailable = False
+        self.source_missing_flags = False
         self.long_dashboard = False
         self.dashboard_stations = None
         self.mutations = 0
+        self.disabled_demo = None
+        self.promo_rows = [fixture_promo(i) for i in range(1, 18)]
+        self.usage_empty = False
+        self.issued_promo = []
 
     def update(self, payload):
         self.update_number += 1
@@ -114,12 +156,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if target.path == "/session-manager/sessions":
             query = dict(urllib.parse.parse_qsl(target.query))
             self.server.session_calls.append(query)
+            if self.server.session_unavailable:
+                self.send_error(404)
+                return
             rows = [
                 row for row in self.server.rows
                 if not query.get("server_id") or row["server_id"] == query["server_id"]
             ]
             self.reply({"sessions": rows})
             return
+        if target.path == "/server-manager/servers":
+            self.server.station_requests += 1
+        if target.path.startswith("/accounting/") and not target.path.startswith(
+            "/accounting/prepaid/issue_promocodes/"
+        ):
+            self.server.account_tokens.append(self.headers.get("X-Auth-Token"))
+            if self.server.account_renew_once:
+                assert target.path == "/accounting/prepaid/list_unused_promocodes/false"
+                self.server.account_renew_once = False
+                self.send_error(401)
+                return
         if target.path == "/server-manager/servers" and self.server.station_failures:
             self.server.station_failures -= 1
             self.send_error(503)
@@ -134,6 +190,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for i in range(45)
             ])
             return
+        if (target.path == "/server-manager/serverproduct/list4edit2/alpha"
+                and self.server.disabled_demo is True):
+            self.reply([
+                {"productId": "game", "name": "Game <demo>", "enabled": False,
+                 "published": False, "available": True},
+                {"productId": "other", "name": "A game", "enabled": True,
+                 "published": True, "available": False},
+            ])
+            return
+        if (target.path == "/server-manager/serverproduct/list4edit2/alpha"
+                and self.server.disabled_demo is False):
+            self.reply([{"productId": "game", "name": "Game <demo>", "enabled": True,
+                         "published": True, "available": True}])
+            return
+        if target.path.startswith("/accounting/prepaid/issue_promocodes/"):
+            self.server.mutations += 1
+            self.reply(self.server.issued_promo)
+            return
+        if target.path == "/server-manager/servers/alpha" and self.server.source_missing_flags:
+            self.reply({"name": "Альфа & <1>", "description": ""})
+            return
         if target.path == "/product-manager/product/listfull2":
             self.server.catalog_requests += 1
             if self.server.catalog_unavailable:
@@ -143,20 +220,62 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/accounting/myaccount": {"uuid": "test-owner"},
             "/server-manager/servers": [
                 {"uuid": "alpha", "name": "Альфа & <1>", "state": "BUSY",
-                 "published": True, "allow_desktop": False},
-                {"uuid": "beta", "name": "Бета", "state": "UNVERIFIED", "published": False},
+                 "published": True, "allow_desktop": False, "disable_updates": True,
+                 "city_name": "Тест-город", "latitude": 0.0, "longitude": 0.0},
+                {"uuid": "beta", "name": "Бета", "state": "UNVERIFIED",
+                 "published": False, "allow_desktop": True, "disable_updates": False},
             ],
             "/server-manager/serverproduct/list4edit2/alpha": [
-                {"productId": "game", "name": "Game <demo>", "enabled": True},
+                {"productId": "game", "name": "Game <demo>", "enabled": True,
+                 "published": True, "available": True},
+                {"productId": "disabled-game", "name": "A disabled <game>", "enabled": False,
+                 "published": False, "available": True},
             ],
-            "/accounting/prepaid/list_unused_promocodes/false": [],
-            "/accounting/prepaid/prepaid_stats4merchant/test-owner": {},
-            "/accounting/tinkoff/prepaid/getOpenedDeals": [],
-            "/accounting/prepaid/list4merchant/test-owner": [],
-            "/accounting/statistics/myserverusageprepared": {},
-            "/server-manager/serverendpoint/list/alpha": [],
+            "/server-manager/serverproduct/list4edit2/alpha/game": {
+                "productId": "game", "title": "Game <demo>", "enabled": True,
+                "published": True, "available": True,
+                "defaultGamePath": "C:/Synthetic/<game>.exe",
+                "defaultWorkPath": "C:/Synthetic",
+                "defaultArgs": "--demo & safe",
+                "defaultAllowedPaths": "C:/Synthetic",
+                "args": "--override",
+            },
+            "/server-manager/serverproduct/list4edit2/beta": [],
+            "/accounting/prepaid/list_unused_promocodes/false": self.server.promo_rows,
+            "/accounting/prepaid/prepaid_stats4merchant/test-owner": {
+                "merchant_id": "test-owner", "allowed_to_sell_minutes": 12345,
+                "sold_minutes": 2345, "used_minutes": 120, "balance": 1234.5,
+            },
+            "/accounting/tinkoff/prepaid/getOpenedDeals": [{
+                "created_on": int(START.timestamp() * 1000), "sum": 1000.25, "payout": None,
+            }],
+            "/accounting/prepaid/list4merchant/test-owner": [{
+                "uuid": "synthetic-settlement", "client_id": "do-not-show",
+                "created_on": int(START.timestamp() * 1000), "has_order": True,
+                "playtime_msecs": 120000,
+            }],
+            "/accounting/statistics/myserverusageprepared": (
+                {} if self.server.usage_empty else fixture_usage()
+            ),
+            "/server-manager/serverendpoint/list/alpha": [
+                {"uuid": "e1", "server_id": "alpha", "ip": "192.0.2.1",
+                 "base_port": 5000, "externally_routable": True},
+                {"uuid": "e2", "server_id": "alpha", "ip": "10.1.2.3",
+                 "base_port": 5001, "externally_routable": None},
+                {"uuid": "e3", "server_id": "alpha", "ip": "198.51.100.30",
+                 "base_port": 5002, "externally_routable": False},
+                {"uuid": "e4", "server_id": "alpha", "ip": "<invalid>",
+                 "base_port": 5003, "externally_routable": True},
+            ],
             "/server-manager/serverendpoint/list/beta": [],
-            "/server-manager/servers/alpha": {"description": "Синтетическое описание"},
+            "/server-manager/servers/alpha": {
+                "name": "Альфа & <1>", "description": "<p>Синтетическое описание</p>",
+                "published": True, "allow_desktop": False, "disable_updates": True,
+            },
+            "/server-manager/servers/beta": {
+                "name": "Бета", "description": "", "published": False,
+                "allow_desktop": True, "disable_updates": False,
+            },
             "/product-manager/product/listfull2": [{"productId": "game", "title": "Game <demo>"}],
         }
         if target.path not in routes:
@@ -170,6 +289,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.calls.append(action)
         args = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         result = True
+        if self.path == "/token-verifier/renewProxyToken":
+            self.server.account_renewals += 1
+            if self.server.account_renewal_denied:
+                assert args == {"proxy_token": "synthetic-renewed"}
+                fixture = json.loads(
+                    (ROOT / "specs/v2/fixtures/api/token_renewal.json").read_text()
+                )
+                self.reply(fixture["conflict"])
+            else:
+                assert args == {"proxy_token": "synthetic-token"}
+                self.reply({"verificationStatus": "success", "proxyToken": "synthetic-renewed"})
+            return
         if self.path.startswith("/server-manager/") or self.path.startswith("/accounting/"):
             self.server.mutations += 1
             self.reply({})
@@ -179,7 +310,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif action == "getChat":
             result = {"id": -100123, "type": "channel", "title": "Синтетический канал"}
         elif action == "getChatMember":
-            result = {"status": "administrator", "can_post_messages": True}
+            result = {"status": "administrator", "can_post_messages": self.server.channel_can_post}
         elif action == "getUpdates":
             offset = args.get("offset", 0)
             self.server.acked.put(offset)
@@ -311,8 +442,207 @@ def exercise(server):
     empty = click(server, clamped, "Обновить")
     assert "Сессии не найдены" in empty["text"] and "стр. 1" in empty["text"]
     assert server.errors.empty()
+    remaining_menu_parity(server)
+    station_menu_parity(server)
     direct_entry_cases(server)
     wizard_navigation(server)
+    feedback_transition(server)
+
+
+def feedback_state(server):
+    with closing(sqlite3.connect(server.db_path)) as db:
+        return db.execute(
+            "SELECT kind,target,mode,revision FROM notice_subscriptions "
+            "WHERE chat_id=? AND kind IN ('personal','channel') ORDER BY kind", (OWNER,),
+        ).fetchall()
+
+
+def feedback_transition(server):
+    personal = click(server, server.command("/feedback_notifications"), "Включить в личке")
+    channel = click(server, personal, "Канал отзывов")
+    for attempt in range(2):
+        assert "Канал не подключён" in channel["text"]
+        preview = wizard_preview(server, channel, "Подключить канал")
+        if attempt == 1:
+            before = feedback_state(server)
+            server.channel_can_post = False
+            denied = click(server, preview, "Включить публикацию")
+            assert "Не удалось проверить канал" in denied["text"], denied
+            assert feedback_state(server) == before
+            server.channel_can_post = True
+            preview = click(server, denied, "Назад")
+            assert "Подключение канала отзывов" in preview["text"]
+            assert feedback_state(server) == before
+        enabled = click(server, preview, "Включить публикацию")
+        before = feedback_state(server)
+        until_processed(server, server.callback(preview, "Включить публикацию"))
+        assert server.output.empty() and feedback_state(server) == before
+        fresh = server.command("/feedback_channel")
+        assert "Синтетический канал" in fresh["text"] and "Сейчас: включены" in fresh["text"]
+        assert enabled["text"] == fresh["text"], "Stale channel panel after confirmation"
+        if attempt == 0:
+            personal = click(server, enabled, "Назад")
+            assert "Канал: Синтетический канал · включены" in personal["text"]
+            assert "Сейчас: включены" in personal["text"]
+            assert feedback_state(server) == before
+            enabled = click(server, personal, "Канал отзывов")
+            assert feedback_state(server) == before
+        disabled = click(server, enabled, "Выключить в канале")
+        assert "Сейчас: выключены" in disabled["text"]
+        before = feedback_state(server)
+        # Another message still has the old channel revision; neither its stale
+        # action nor Back from the error may change bindings or personal settings.
+        stale = click(server, fresh, "Отключить канал")
+        assert "Состояние уже изменилось" in stale["text"], stale
+        assert feedback_state(server) == before
+        restored = click(server, stale, "Назад")
+        assert "Сейчас: выключены" in restored["text"], restored
+        assert feedback_state(server) == before
+        server.channel_can_post = False
+        denied = click(server, disabled, "Включить в канале")
+        assert "Публикация недоступна" in denied["text"], denied
+        assert feedback_state(server) == before
+        server.channel_can_post = True
+        disabled = click(server, denied, "Назад")
+        assert "Сейчас: выключены" in disabled["text"] and feedback_state(server) == before
+        # Re-enable from the restored panel, then disconnect with the new revision.
+        enabled = click(server, disabled, "Включить в канале")
+        assert "Сейчас: включены" in enabled["text"]
+        channel = click(server, enabled, "Отключить канал")
+    assert "Канал не подключён" in channel["text"]
+    before = feedback_state(server)
+    personal = click(server, channel, "Назад")
+    assert "Канал: не подключён" in personal["text"]
+    assert feedback_state(server) == before
+    # The explicit numeric command binds once in disabled mode. Navigate away
+    # and back via a different message, after changing the live settings.
+    direct = server.command("/feedback_channel -100123")
+    assert "Сейчас: выключены" in direct["text"]
+    live = click(server, direct, "Включить в канале")
+    assert "Сейчас: включены" in live["text"]
+    before = feedback_state(server)
+    fresh_personal = click(server, live, "Назад")
+    assert "Канал: Синтетический канал · включены" in fresh_personal["text"]
+    assert feedback_state(server) == before
+    fresh_personal = click(server, fresh_personal, "Выключить в личке")
+    channel = click(server, fresh_personal, "Канал отзывов")
+    channel = click(server, channel, "Отключить канал")
+    personal = click(server, channel, "Назад")
+    assert "Сейчас: выключены" in personal["text"] and "Канал: не подключён" in personal["text"]
+
+
+def remaining_menu_parity(server):
+    stations = server.command("/stations")
+    text = stations["text"]
+    for expected in (
+        "Альфа &amp; &lt;1&gt;\nТест-город\nВнешние:",
+        "192.0.2.1:5000 · Тестоград, Пример &lt;Сеть&gt;, 111 км",
+        "IP неизвестен:5003",
+        "Внутренние:\n10.1.2.3:5001",
+        "198.51.100.30:5002 · Testburg, Test &amp; Network",
+        "Бета · скрыта · UNVERIFIED\nEndpoints не найдены.",
+    ):
+        assert expected in text, text
+    assert "<invalid>" not in text and "192.0.2.1" in text
+    assert server.command("/stationsInfo")["text"] == text
+    server.disabled_demo = False
+    assert server.command("/disabled")["text"] == "Проблемных продуктов нет."
+    server.disabled_demo = True
+    assert server.command("/disabled")["text"] == (
+        "Альфа &amp; &lt;1&gt;\nA game: недоступен\n"
+        "Game &lt;demo&gt;: отключен, не опубликован"
+    )
+    server.disabled_demo = None
+    personal = server.command("/feedback_notifications")
+    for expected in (
+        "<b>Уведомления об отзывах</b>", "Сейчас: выключены",
+        "Новые оценки и комментарии после сессий на всех ваших станциях.",
+        "Канал: не подключён", "Демонстрационный пример · вымышленные данные",
+        "Новый отзыв", "Все ваши станции:", "Эта станция:",
+    ):
+        assert expected in personal["text"], personal
+    panel = click(server, personal, "Канал отзывов")
+    assert "<b>Канал отзывов</b>" in panel["text"] and "Канал не подключён." in panel["text"]
+    assert "Реакции можно включить в настройках канала." in panel["text"]
+    assert "Все наши станции:" in panel["text"]
+    restored = click(server, panel, "Назад")
+    assert "Все ваши станции:" in restored["text"]
+    help_text = server.command("/help")["text"]
+    for expected in (
+        "/token &lt;token&gt;", "/limit &lt;N&gt;", "/game_updates [название]",
+        "/promocode &lt;minutes&gt;", "/server_description &lt;text&gt;", "Совместимость:",
+    ):
+        assert expected in help_text, help_text
+
+
+def station_menu_parity(server):
+    server.rows = fixture_sessions()
+    server.long_dashboard = False
+    page = server.command("/station_manage")
+    assert page["text"] == "Управление станциями · стр. 1/1\nВыберите станцию:", page
+    labels = [b["text"] for row in page["reply_markup"]["inline_keyboard"] for b in row]
+    assert "Бета · скрыта · UNVERIFIED" in labels, page
+    panel = click(server, page, "Альфа & <1>")
+    assert panel["text"] == (
+        "<b>Альфа &amp; &lt;1&gt;</b>\n"
+        "<b>Game &lt;demo&gt;</b> · 💳 prepaid ✅ finished · 00:01 · 6 мин · Тестоград"
+    ), panel
+    assert server.session_calls[-1] == {"server_id": "alpha", "limit": "1"}
+    labels = [b["text"] for row in panel["reply_markup"]["inline_keyboard"] for b in row]
+    for label in ("✅ Опубликована", "🚫 Полный доступ", "🚫 Обновления", "🎮 Игры", "📝 Описание"):
+        assert label in labels, panel
+    assert "2001:db8::1" not in panel["text"] and "synthetic-client" not in panel["text"]
+    games = click(server, panel, "🎮 Игры")
+    assert "Игры станции Альфа &amp; &lt;1&gt; · стр. 1/1" in games["text"]
+    labels = [b["text"] for row in games["reply_markup"]["inline_keyboard"] for b in row]
+    assert labels[:2] == ["🚫 A disabled <game> · отключен, не опубликован", "✅ Game <demo>"]
+    detail = click(server, games, "✅ Game <demo>")
+    for expected in (
+        "Игра на станции Альфа &amp; &lt;1&gt;",
+        "<b>Game &lt;demo&gt;</b>",
+        "Технический ID: <code>game</code>",
+        "Статус: включена · опубликована · доступна",
+        "Параметры запуска по умолчанию",
+        "Путь: <code>C:/Synthetic/&lt;game&gt;.exe</code>",
+        "Рабочая папка: <code>C:/Synthetic</code>",
+        "Аргументы: <code>--demo &amp; safe</code>",
+        "Доступные пути: <code>C:/Synthetic</code>",
+        "Переопределения\nАргументы: <code>--override</code>",
+    ):
+        assert expected in detail["text"], detail
+    games = click(server, detail, "Назад")
+    panel = click(server, games, "Назад")
+    source = click(server, panel, "📝 Описание")
+    assert "Исходник описания станции" in source["text"]
+    assert (
+        '<pre><code class="language-html">&lt;p&gt;Синтетическое описание&lt;/p&gt;</code></pre>'
+        in source["text"]
+    )
+    panel = click(server, source, "Назад")
+    page = click(server, panel, "Назад")
+    beta = click(server, page, "Бета · скрыта · UNVERIFIED")
+    assert beta["text"] == "<b>Бета</b>\nнет сессий", beta
+    empty = click(server, beta, "🎮 Игры")
+    assert "Игры не найдены." in empty["text"], empty
+    beta = click(server, empty, "Назад")
+    server.session_unavailable = True
+    failed = server.command("/manage alpha")
+    assert "ошибка загрузки последней сессии" in failed["text"], failed
+    server.session_unavailable = False
+    restored = server.command("/manage alpha")
+    assert "<b>Game &lt;demo&gt;</b>" in restored["text"], restored
+    server.dashboard_stations = [{"uuid": "alpha", "name": "Альфа & <1>", "state": "BUSY"}]
+    server.source_missing_flags = True
+    unknown = server.command("/manage alpha")
+    assert "Публикация: неизвестно" in unknown["text"]
+    assert "Полный доступ: неизвестно" in unknown["text"]
+    assert "Обновления: неизвестно" in unknown["text"]
+    labels = [b["text"] for row in unknown["reply_markup"]["inline_keyboard"] for b in row]
+    assert not any(word in label for word in ("Публикация", "Полный доступ", "Обновления")
+                   for label in labels), unknown
+    server.dashboard_stations = None
+    server.source_missing_flags = False
+    assert server.mutations == 0
 
 
 def cancel_after_station_change(server):
@@ -320,7 +650,7 @@ def cancel_after_station_change(server):
     # after another message has selected Beta. Never revive it on return.
     preview = server.command("/desktop_on")
     assert "Подтвердите" in preview["text"]
-    selected = click(server, server.command("/station"), "Бета")
+    selected = click(server, server.command("/station"), "Бета · скрыта · UNVERIFIED")
     assert "Станция выбрана: Бета" in selected["text"]
     until_processed(server, server.callback(preview, "Отмена"))
     cancelled = None if server.output.empty() else server.output.get_nowait()
@@ -457,6 +787,8 @@ def wizard_navigation(server):
 def current_after_restart(server):
     server.rows = fixture_sessions()
     server.long_dashboard = False
+    panel = server.command("/manage alpha")
+    assert "<b>Game &lt;demo&gt;</b>" in panel["text"], panel
     dashboard = server.command("/current")
     sessions = server.command("/sessions")
     title = "Game &lt;demo&gt;"
@@ -522,11 +854,171 @@ def current_after_restart(server):
     server.catalog_unavailable = False
     recovered = click(server, failed, "Обновить")
     assert title in recovered["text"], recovered["text"]
+    account_menu_parity(server)
+
+
+def account_menu_parity(server):
+    panel = server.command("/account_menu")
+    balance = click(server, panel, "Баланс и выплаты")
+    for expected in (
+        "Доступно к продаже: 12 345 мин", "Продано: 2 345 мин", "Использовано: 120 мин",
+        "Баланс минут: 1 234.50",
+        "2026-05-19 00:01 · сумма 1 000.25 · к выплате скрыто",
+        "2026-05-19 00:01 · 2 мин · заказ",
+    ):
+        assert expected in balance["text"], balance
+    assert "do-not-show" not in balance["text"]
+    panel = click(server, balance, "Назад")
+    usage = click(server, panel, "Статистика использования")
+    for expected in (
+        "Сегодня: 2 сессий · 1 ч 0 мин",
+        "Неделя: 12 сессий · 12 ч 0 мин",
+        "Месяц: 1 234 сессий · 6 д 6 ч",
+        "1. Альфа &amp; &lt;1&gt; · 12 сессий · 2 ч 0 мин",
+        "2. Бета · 5 сессий · 2 ч 0 мин",
+        "3. станция <code>unknown-station</code> · 2 сессий · 1 ч 0 мин",
+        "1. Game &lt;demo&gt; · 10 сессий · 1 ч 0 мин",
+        "2. product <code>unknown-product</code> · 1 сессий · 1 мин",
+    ):
+        assert expected in usage["text"], usage
+    panel = click(server, usage, "Назад")
+    promos = click(server, panel, "Неактивированные промокоды")
+    for i in range(1, 18):
+        expected = f"<code>SYNTHETIC&lt;{i}&gt;&amp;</code> · 60 мин · до 2026-05-20 00:01"
+        assert expected in promos["text"]
+    server.promo_rows = [fixture_promo(i) for i in range(1, 101)]
+    promos = server.command("/promocodes")
+    seen = promos["text"]
+    for _ in range(10):
+        buttons = [b["text"] for row in promos["reply_markup"]["inline_keyboard"] for b in row]
+        if "Текст →" not in buttons:
+            break
+        promos = click(server, promos, "Текст →")
+        seen += promos["text"]
+    for i in range(1, 101):
+        assert f"<code>SYNTHETIC&lt;{i}&gt;&amp;</code>" in seen, i
+    server.promo_rows = []
+    assert server.command("/promocodes")["text"] == "Неактивированных промокодов нет."
+    selected = click(server, server.command("/station"), "Альфа & <1>")
+    assert "Станция выбрана: Альфа" in selected["text"]
+    server.dashboard_stations = [{"uuid": "beta", "name": "Бета", "state": "OFFLINE"}]
+    stale = server.command("/usage")
+    assert "Месяц: 1 234 сессий" in stale["text"], stale
+    assert "станция <code>alpha</code>" in stale["text"], stale
+    server.dashboard_stations = None
+    server.usage_empty = True
+    empty_usage = server.command("/usage")
+    assert empty_usage["text"].count("Нет данных.") == 2
+    server.usage_empty = False
+    # Fake issuance only: a success HTTP envelope without a code must not claim issuance.
+    before = server.mutations
+    pending = server.command("/promocode 60")
+    failed = click(server, pending, "Подтвердить")
+    assert "не подтверждён" in failed["text"] and "/promocodes" in failed["text"], failed
+    assert server.mutations == before + 1
+
+    # The suggested read-only recovery must work even when the station API,
+    # unrelated to accounting, returns 503. Simulate an existing code after
+    # the ambiguous issuance, then exercise command and inline entry.
+    server.promo_rows = [fixture_promo(601)]
+    server.station_failures = 100
+    station_reads = server.station_requests
+    server.account_renew_once = True
+    server.account_tokens.clear()
+    verified = server.command("/promocodes")
+    assert "<code>SYNTHETIC&lt;601&gt;&amp;</code>" in verified["text"], verified
+    assert server.account_tokens == ["synthetic-token", "synthetic-renewed"]
+    assert server.account_renewals == 1
+    panel = server.command("/account_menu")
+    promos = click(server, panel, "Неактивированные промокоды")
+    assert "<code>SYNTHETIC&lt;601&gt;&amp;</code>" in promos["text"]
+    assert server.account_tokens[-1] == "synthetic-renewed"
+    panel = click(server, promos, "Назад")
+    balance = click(server, panel, "Баланс и выплаты")
+    assert "Доступно к продаже: 12 345 мин" in balance["text"]
+    assert "Баланс минут: 1 234.50" in server.command("/account")["text"]
+    assert server.station_requests == station_reads
+    assert server.account_renewals == 1 and server.mutations == before + 1
+    # A station-bound read must still fail closed, not invent data.
+    unavailable = server.command("/current")
+    assert "Drova временно недоступен" in unavailable["text"], unavailable
+    assert server.station_requests == station_reads + 3
+    server.station_failures = 0
+
+    # Malformed station data is likewise irrelevant to the read-only list and
+    # billing; usage still needs station metadata.
+    server.dashboard_stations = {"unexpected": True}
+    station_reads = server.station_requests
+    assert "<code>SYNTHETIC&lt;601&gt;&amp;</code>" in server.command("/promocodes")["text"]
+    assert "Доступно к продаже: 12 345 мин" in server.command("/account")["text"]
+    assert server.station_requests == station_reads
+    assert "Drova временно недоступен" in server.command("/usage")["text"]
+    assert server.station_requests == station_reads + 1
+    assert server.mutations == before + 1
+    server.dashboard_stations = None
+
+    server.issued_promo = [fixture_promo(601)]
+    pending = server.command("/promocode 60")
+    issued = click(server, pending, "Подтвердить")
+    assert "Выпущен промокод на 60 мин:" in issued["text"]
+    assert "<code>SYNTHETIC&lt;601&gt;&amp;</code>" in issued["text"]
+    assert server.mutations == before + 2
+
+
+def denied_account_renewal(server, db_path):
+    with closing(sqlite3.connect(db_path)) as db, db:
+        profile = db.execute(
+            "SELECT owner, station, session_limit, timezone, encrypted_token "
+            "FROM profiles WHERE chat_id=?", (OWNER,),
+        ).fetchone()
+        assert profile and profile[0] == "test-owner" and profile[-1]
+        db.execute(
+            "INSERT OR REPLACE INTO notice_subscriptions"
+            "(chat_id,kind,target,mode,cursor,initialized) "
+            "VALUES (?, 'games', ?, 'all', 'fixture:42', 1)", (OWNER, OWNER),
+        )
+        db.execute(
+            "INSERT INTO notice_events VALUES(?, 'games', 'fixture:42', 'pending', ?, 0, 0)",
+            (OWNER, 2**40),
+        )
+    server.account_renew_once = True
+    server.account_renewal_denied = True
+    server.account_tokens.clear()
+    before = server.account_renewals
+    mutations = server.mutations
+    station_reads = server.station_requests
+    denied = server.command("/promocodes")
+    assert "/token" in denied["text"] and "Не удалось подтвердить доступ" in denied["text"]
+    assert "fixture-fresh" not in denied["text"]
+    assert server.account_tokens == ["synthetic-renewed"]
+    assert server.account_renewals == before + 1 and server.mutations == mutations
+    assert server.station_requests == station_reads
+    with closing(sqlite3.connect(db_path)) as db:
+        stored = db.execute(
+            "SELECT owner, station, session_limit, timezone, encrypted_token "
+            "FROM profiles WHERE chat_id=?", (OWNER,),
+        ).fetchone()
+        assert stored[:4] == profile[:4] and stored[-1] and stored[-1] != profile[-1]
+        assert db.execute(
+            "SELECT cursor,body FROM notice_subscriptions JOIN notice_events USING(chat_id,kind) "
+            "WHERE chat_id=? AND kind='games' AND event_key='fixture:42'", (OWNER,),
+        ).fetchall() == [("fixture:42", "pending")]
+
+
+def denied_account_after_restart(server):
+    before = server.account_renewals
+    mutations = server.mutations
+    server.account_tokens.clear()
+    blocked = server.command("/promocodes")
+    assert "/token" in blocked["text"] and "подключите" in blocked["text"]
+    assert server.account_tokens == [] and server.account_renewals == before
+    assert server.mutations == mutations
 
 
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory, Harness() as server:
+        server.db_path = Path(directory) / "data/test.sqlite3"
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         fixtures = json.loads(subprocess.check_output([
@@ -540,7 +1032,11 @@ def main():
             "RUST_BOT_REQUIRE_MIGRATED": "0", "RUST_BOT_DB": "data/test.sqlite3",
             "GAME_UPDATES_ENABLED": "false", **fixtures,
         }
-        for scenario in (exercise, current_after_restart):
+        def account_with_denied_renewal(server):
+            current_after_restart(server)
+            denied_account_renewal(server, Path(directory) / "data/test.sqlite3")
+
+        for scenario in (exercise, account_with_denied_renewal, denied_account_after_restart):
             with subprocess.Popen([binary], cwd=directory, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as child:
                 try:

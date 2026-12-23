@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from datetime import UTC, datetime
 
-from sessions_navigation_smoke import ROOT, Handler, Harness, click
+from sessions_navigation_smoke import ROOT, Handler, Harness, click, until_processed
 
 
 class FeedHandler(Handler):
@@ -63,7 +63,15 @@ class FeedHandler(Handler):
             assert body == {"proxy_token": "synthetic-token"}
             self.server.renewals += 1
             time.sleep(getattr(self.server, "renewal_delay", 0))
-            self.reply({"proxyToken": "synthetic-renewed"})
+            outcome = getattr(self.server, "renewal_outcome", "success")
+            if outcome == "denied":
+                self.reply({"verificationStatus": "failed", "proxyToken": "synthetic-conflict"})
+            elif outcome == "forbidden":
+                self.send_error(403)
+            elif outcome == "ambiguous":
+                self.send_error(503)
+            else:
+                self.reply({"verificationStatus": "success", "proxyToken": "synthetic-renewed"})
             return
         super().do_POST()
 
@@ -183,6 +191,13 @@ def main():
             assert "Игры не найдены." in missing["text"]
             # Existing subscription period and pending part must survive bulk edits.
             ids = {f"p{i}": f"00000000-0000-4000-8000-{i:012}" for i in range(1, 6)}
+            # 21 games: selected-first order would hide new choices if bulk keeps page 2.
+            while len(feed["games"]) < 21:
+                i = len(feed["games"]) + 100
+                feed["games"].append({
+                    "id": f"steam:{i}", "title": f"Z Extra {i}", "provider": "steam",
+                    "buildid": "1", "error_code": None,
+                })
             feed["catalog_updated_at"] = datetime.now(UTC).isoformat()
             feed["drova_product_map"] = {
                 ids["p1"]: "steam:13", ids["p2"]: "hoyo:test", ids["p3"]: "steam:2",
@@ -229,8 +244,11 @@ def main():
                     ).fetchall()
                     return sub, queue
             before, queue_before = snapshot()
-            panel = server.command("/game_updates")
+            panel = click(server, server.command("/game_updates"), "Страница →")
+            assert "Страница 2/3" in panel["text"]
+            old_panel = panel
             panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Страница 1/3" in panel["text"], "bulk success did not return to first page"
             assert "Режим: Все поддерживаемые игры" in panel["text"]
             assert "Выбрано игр: 3" in panel["text"]
             assert labels(panel)[5:8] == [
@@ -244,7 +262,21 @@ def main():
             assert selected["selected"]["steam:1"] == 13.5
             assert set(selected["selected"]) == {"steam:1", "steam:13", "hoyo:test"}
             assert selected["selected"]["steam:13"] > 13.5
+            counts = (len(server.bulk_account_tokens), len(server.bulk_station_calls))
+            until_processed(
+                server, server.callback(old_panel, "Добавить игры моих станций в выбранные")
+            )
+            assert server.output.empty() and snapshot() == (sub, queued)
+            assert counts == (len(server.bulk_account_tokens), len(server.bulk_station_calls))
+            panel = click(server, panel, "Обновить")
+            assert "Страница 1/3" in panel["text"]
+            panel = click(server, panel, "Назад")
+            assert "Бот подключен" in panel["text"] and snapshot() == (sub, queued)
+            assert counts == (len(server.bulk_account_tokens), len(server.bulk_station_calls))
+            panel = click(server, server.command("/game_updates"), "Страница →")
+            assert "Страница 2/3" in panel["text"]
             panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Страница 2/3" in panel["text"] and "Добавлено игр: 0" in panel["text"]
             assert snapshot() == (sub, queued)
             # One successful station and one 503 must produce no partial edit.
             server.station_products["alpha"].append({"productId": ids["p4"], "enabled": True})
@@ -252,6 +284,7 @@ def main():
             panel = click(server, panel, "Добавить игры моих станций в выбранные")
             assert "Не удалось получить полный список игр на станциях" in panel["text"]
             assert snapshot() == (sub, queued)
+            assert "Страница 2/3" in panel["text"]
             server.fail_station = None
             # The last read is slow after the earlier station found a new game.
             # A stalled GET must not hold the serial Telegram loop past the
@@ -269,6 +302,18 @@ def main():
             assert time.monotonic() - started < 3.5, "slow read blocked next Telegram update"
             server.slow_station = None
 
+            server.renew_station = "alpha"
+            server.station_products["beta"].append({"productId": ids["p3"], "enabled": "true"})
+            server.bulk_station_calls.clear()
+            panel = click(server, panel, "Добавить игры моих станций в выбранные")
+            assert "Не удалось получить полный список игр на станциях" in panel["text"]
+            assert snapshot() == (sub, queued) and server.renewals == 1
+            assert server.bulk_station_calls == ["alpha", "alpha", "beta"]
+            server.station_products["beta"].pop()
+            # Reconnect with the old synthetic credential to isolate the late-success case.
+            server.command("/token synthetic-token")
+            assert snapshot() == (sub, queued)
+
             # A renewal started before the deadline is a mutation. Let its
             # confirmed response arrive after expiry, persist it, and reject
             # the snapshot without issuing another read with the old token.
@@ -278,7 +323,7 @@ def main():
             server.bulk_station_calls.clear()
             panel = click(server, panel, "Добавить игры моих станций в выбранные")
             assert "Не удалось получить полный список игр на станциях" in panel["text"]
-            assert snapshot() == (sub, queued) and server.renewals == 1
+            assert snapshot() == (sub, queued) and server.renewals == 2
             assert server.bulk_station_calls == ["alpha"], server.bulk_station_calls
             server.renew_station = None
             server.station_products["beta"].append({"productId": ids["p3"], "enabled": "true"})
@@ -287,12 +332,25 @@ def main():
             assert snapshot() == (sub, queued)
             server.station_products["beta"].pop()
             assert server.bulk_account_tokens[-1] == "synthetic-renewed"
-            assert server.renewals == 1
+            assert server.renewals == 2
+            # The prior callback is valid for this rendered view, but its source vanished.
             mapping = feed.pop("drova_product_map")
+            counts = (len(server.bulk_account_tokens), len(server.bulk_station_calls))
             panel = click(server, panel, "Добавить игры моих станций в выбранные")
             assert "Не удалось получить полный список игр на станциях" in panel["text"]
             assert snapshot() == (sub, queued)
+            assert counts == (len(server.bulk_account_tokens), len(server.bulk_station_calls))
+            assert "Добавить игры моих станций в выбранные" not in labels(panel)
+            panel = click(server, panel, "＋ Demo 02 · Steam · нет данных")
+            assert "Выбрано игр: 4" in panel["text"]
+            panel = click(server, panel, "✓ Demo 02 · Steam · нет данных")
+            assert snapshot() == (sub, queued)
+            feed["drova_product_map"] = ["invalid mapping"]
+            panel = click(server, panel, "Обновить")
+            assert "＋ Demo 02 · Steam · нет данных" in labels(panel)
+            assert "Добавить игры моих станций в выбранные" not in labels(panel)
             feed["drova_product_map"] = mapping
+            panel = click(server, panel, "Обновить")
             server.station_owner = "foreign-owner"
             panel = click(server, panel, "Добавить игры моих станций в выбранные")
             assert "Не удалось получить полный список игр на станциях" in panel["text"]
@@ -323,6 +381,9 @@ def main():
             with sqlite3.connect(db_path) as db:
                 policy = json.loads(activated[4])
                 policy["selected"]["steam:999"] = 20.0
+                policy["selected"]["steam:13"] = 12.0
+                policy["selected"]["steam:1"] = 20.0
+                policy["enabled_since"] = 10.0
                 db.execute(
                     "UPDATE notice_subscriptions SET mode=?,game_policy=? WHERE kind='games'",
                     ("selected:hoyo:test,steam:1,steam:13,steam:999", json.dumps(policy)),
@@ -340,6 +401,19 @@ def main():
                         "INSERT INTO notice_events(chat_id,kind,event_key,body,due,exact)"
                         "VALUES(100,'games',?,?,4102444800,?)", (key, body, exact),
                     )
+                # A shared launcher event was admitted via steam:13 before steam:1
+                # was added. After removing 13, only a strictly later event remains.
+                for seq, stamp in [(45, "19.999"), (46, "20.000"), (47, "20.001")]:
+                    db.execute(
+                        "INSERT INTO notice_events(chat_id,kind,event_key,body,due,exact)"
+                        "VALUES(100,'games',?,?,4102444800,0)",
+                        (f"fixture:{seq}", "• <b>Shared</b> · <code>1</code>\n"
+                         f"<i>Обнаружено (UTC): 1970-01-01T00:00:{stamp}Z"
+                         " · steam:hub · steam · launcher</i>"),
+                    )
+            feed.setdefault("objects", []).append(
+                {"id": "steam:hub", "related_games": ["steam:13", "steam:1"]}
+            )
             panel = server.command("/game_updates")
             assert "✓ steam:999 · Steam · нет в каталоге" in labels(panel)
             panel = click(server, panel, "✓ steam:999 · Steam · нет в каталоге")
@@ -350,6 +424,32 @@ def main():
             assert bodies["fixture:43"] is None
             assert "Other" in bodies["fixture:44"]
             assert bodies["legacy-digest:other"] == "accepted exact part"
+            assert bodies["fixture:45"] is None and bodies["fixture:46"] is None
+            assert "Shared" in bodies["fixture:47"]
+
+            # Bound auth guard: denied HTTP 200 conflict, explicit 403 and ambiguous 503.
+            # Rotation begins before the deadline and resolves after it, without a second
+            # station GET. A following command must not silently retry the credential.
+            for outcome in ("denied", "forbidden", "ambiguous"):
+                server.command("/token synthetic-token")
+                before = snapshot()
+                panel = server.command("/game_updates")
+                server.renew_station = "alpha"
+                server.renewal_outcome = outcome
+                server.renewal_delay = 2.2
+                renewals = server.renewals
+                server.bulk_station_calls.clear()
+                panel = click(server, panel, "Добавить игры моих станций в выбранные")
+                assert "Подключите аккаунт заново" in panel["text"], (outcome, panel)
+                assert snapshot() == before and server.renewals == renewals + 1
+                assert server.bulk_station_calls == ["alpha"]
+                counts = (len(server.bulk_account_tokens), len(server.bulk_station_calls))
+                fresh = server.command("/game_updates")
+                assert "подключите" in fresh["text"].lower()
+                assert server.renewals == renewals + 1
+                assert counts == (len(server.bulk_account_tokens), len(server.bulk_station_calls))
+                assert snapshot() == before
+                server.renew_station = None
 
 
         finally:

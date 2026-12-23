@@ -115,7 +115,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if offset == 0:
                     result = UPDATE_BATCH
                 elif offset == 5:
-                    mid, data = keyboard_button("Игровая <1>")
+                    mid, data = keyboard_button("Игровая <1> · ONLINE")
                     result = [callback(5, "ss|s=foreign"), callback(6, data, message_id=mid),
                               command(7, "/sessions"), command(8, "/export_sessions_csv"),
                               command(9, "/export_product_time"), callback(10, "rd|s=foreign|e=1"),

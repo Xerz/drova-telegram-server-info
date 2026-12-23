@@ -75,6 +75,16 @@ products are not matched by title. The button adds without deleting prior choice
 switching the mode; manual add/remove works the same way. An explicit mode selection can
 activate the chosen games. Existing choices keep activation timestamps and pending
 notifications on additive edits. An idempotent repeat does not reset cursor or activation.
+A successful bulk add that changes the saved list returns to page 1 of the current
+search, so newly selected games appear first. Failure or no-op preserves the page.
+When the catalog mapping is absent, invalid or stale, the bulk action is unavailable;
+manual choices still work and stale bulk callbacks never read private station data.
+A renewal uses the bound credential guard and persists a verified replacement
+before the single retry; denied or unconfirmed rotation needs reconnect, not a replay.
+When a shared launcher/resource game is removed in selected mode, retain its queued
+non-exact event only if another still-selected related game was active strictly
+before that event's observation (same millisecond boundary as ingress). Unknown
+or malformed relation metadata and already accepted exact parts are not guessed.
 The automatic station-following mode is not part of this one-time selection feature.
 
 The explicit Off action remains available even when the watcher catalogue is
