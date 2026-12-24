@@ -1,0 +1,12 @@
+<protocol name="app_metadata">
+  <version>123456</version>
+  <predefined_section>
+    <app_id>MT.RU.PRODUCTION</app_id>
+    <chain_id>sd3_hd3</chain_id>
+    <client_types default="hd">
+      <client_type id="sd"><client_parts><client_part id="locale"/><client_part id="client"/><client_part id="sdcontent"/></client_parts></client_type>
+      <client_type id="hd"><client_parts><client_part id="locale"/><client_part id="client"/><client_part id="sdcontent"/><client_part id="hdcontent"/></client_parts></client_type>
+    </client_types>
+  </predefined_section>
+  <generated_section><launch_forbidden>False</launch_forbidden><stop_supporting>False</stop_supporting></generated_section>
+</protocol>
