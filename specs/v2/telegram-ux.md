@@ -81,6 +81,12 @@
   change state or reapply a side effect. Refresh and page changes replace the current
   screen rather than adding history. Back restores a screen, not an action.
 - Keep an old screen recoverable if updating it fails. Distinguish page controls from Back.
+- Refresh on the current dashboard and session list remains usable on the same message
+  after inactivity, cache eviction and bot restart. Restore only the read-only view,
+  preserving session filter, selected station and page (clamp against fresh data).
+  Never restore or replay a confirmation. Bind recovery to the private chat, current
+  merchant and the bot's own message keyboard; reject foreign or superseded controls.
+  If recovery is impossible, acknowledge with a short instruction to reopen the menu.
 - Slash commands that open menus, details or confirmation screens use the same message-scoped
   navigation as inline entry. A directly opened screen has its logical parent, or the main menu
   if it is already top-level. This applies to account screens, station selection/management,

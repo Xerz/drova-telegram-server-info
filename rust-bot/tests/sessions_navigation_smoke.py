@@ -83,6 +83,8 @@ class Harness(http.server.ThreadingHTTPServer):
         self.calls = []
         self.update_number = 0
         self.message_number = 1000
+        self.presented = {}
+        self.toasts = []
         self.reject_next_edit = False
         self.channel_can_post = True
         self.catalog_requests = 0
@@ -125,13 +127,16 @@ class Harness(http.server.ThreadingHTTPServer):
             for button in row
             if button["text"] == label
         )
+        mid = view["message_id"] if message_id is None else message_id
         self.update({"callback_query": {
             "id": str(self.update_number + 1),
             "from": {"id": actor},
             "data": data,
             "message": {
-                "message_id": view["message_id"] if message_id is None else message_id,
+                "message_id": mid,
                 "chat": {"type": "private", "id": OWNER},
+                "from": {"id": 123},
+                "reply_markup": self.presented.get(mid, {}).get("reply_markup", {}),
             },
         }})
         return self.update_number
@@ -332,7 +337,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.message_number += 1
             mid = args.get("message_id", self.server.message_number)
             result = {"message_id": mid, "chat": {"id": OWNER, "type": "private"}}
-            self.server.output.put({**args, "message_id": mid, "method": action})
+            rendered = {**args, "message_id": mid, "method": action}
+            self.server.presented[mid] = rendered
+            self.server.output.put(rendered)
+        elif action == "answerCallbackQuery":
+            self.server.toasts.append(args)
         elif action not in {"answerCallbackQuery", "deleteMessage", "setMyCommands"}:
             self.server.errors.put(action)
             self.send_error(404)
@@ -1015,6 +1024,98 @@ def denied_account_after_restart(server):
     assert server.mutations == mutations
 
 
+
+def refresh_before_restart(server):
+    server.long_dashboard = False
+    server.rows = fixture_sessions()
+    server.command("/limit 10")
+    server.refresh_dashboard = server.command("/current")
+    server.refresh_sessions = server.command("/sessions_short")
+    server.refresh_sessions = click(server, server.refresh_sessions, "Выбрать станцию")
+    server.refresh_sessions = click(server, server.refresh_sessions, "Альфа & <1>")
+    server.refresh_sessions = click(server, server.refresh_sessions, "Страница →")
+    assert "стр. 2" in server.refresh_sessions["text"]
+    server.refresh_confirmation = server.command("/desktop_on")
+    server.refresh_other = click(server, server.command("/start"), "Текущее состояние станций")
+    until_processed(server, server.update_number)
+
+
+def refresh_after_restart(server):
+    mutations = server.mutations
+    reads = len(server.session_calls)
+    # A legitimate button pasted into another message, or sent by a foreign actor,
+    # cannot revive a read-only screen after the cache was lost.
+    until_processed(server, server.callback(server.refresh_dashboard, "Обновить",
+                                           message_id=server.refresh_other["message_id"]))
+    until_processed(server, server.callback(server.refresh_dashboard, "Обновить", actor=OWNER + 1))
+    assert server.output.empty() and len(server.session_calls) == reads
+    # Even a fabricated keyboard carrying tampered signed data is not recoverable.
+    dashboard = server.refresh_dashboard
+    forged = json.loads(json.dumps(dashboard))
+    for row in forged["reply_markup"]["inline_keyboard"]:
+        for button in row:
+            if button["text"] == "Обновить":
+                data = button["callback_data"]
+                button["callback_data"] = data[:10] + ("A" if data[10] != "A" else "B") + data[11:]
+    server.presented[dashboard["message_id"]] = forged
+    until_processed(server, server.callback(forged, "Обновить"))
+    assert server.output.empty() and len(server.session_calls) == reads
+    assert "устарело" in server.toasts[-1]["text"]
+    server.presented[dashboard["message_id"]] = dashboard
+    until_processed(server, server.callback(server.refresh_confirmation, "Подтвердить"))
+    assert server.output.empty() and server.mutations == mutations
+    assert "устарело" in server.toasts[-1]["text"]
+    # A switched account cannot use the old merchant's descriptor even when
+    # Telegram is still displaying its original keyboard.
+    with closing(sqlite3.connect(server.db_path)) as db, db:
+        db.execute("UPDATE profiles SET owner=? WHERE chat_id=?", ("other-owner", OWNER))
+    before = len(server.session_calls)
+    until_processed(server, server.callback(server.refresh_dashboard, "Обновить"))
+    assert server.output.empty() and len(server.session_calls) == before
+    assert "устарело" in server.toasts[-1]["text"]
+    with closing(sqlite3.connect(server.db_path)) as db, db:
+        db.execute("UPDATE profiles SET owner=? WHERE chat_id=?", ("test-owner", OWNER))
+
+    # A definitive failed read/edit must leave the visible recovery button usable.
+    server.station_failures = 3
+    until_processed(server, server.callback(server.refresh_dashboard, "Обновить"))
+    assert server.output.empty()
+    server.reject_next_edit = True
+    until_processed(server, server.callback(server.refresh_dashboard, "Обновить"))
+    assert server.output.empty()
+
+    before = len(server.session_calls)
+    until_processed(server, server.callback(server.refresh_dashboard, "Обновить"))
+    assert not server.output.empty(), "Dashboard refresh ignored after real process restart"
+    dashboard = server.output.get_nowait()
+    assert dashboard["method"] == "editMessageText"
+    assert dashboard["message_id"] == server.refresh_dashboard["message_id"]
+    assert len(server.session_calls) > before
+    assert "…ient-0" in dashboard["text"] and "2001:db8::1" not in dashboard["text"]
+    assert sum(a["callback_query_id"] == str(server.update_number) for a in server.toasts) == 1
+    other = click(server, server.refresh_other, "Обновить")
+    assert "…ient-0" in other["text"]
+    # The other message has its own station and page, not the current global preference.
+    click(server, server.command("/station"), "Бета · скрыта · UNVERIFIED")
+    before = len(server.session_calls)
+    sessions = click(server, server.refresh_sessions, "Обновить")
+    assert "стр. 2" in sessions["text"] and "Альфа &amp; &lt;1&gt;" in sessions["text"]
+    assert server.session_calls[-1]["server_id"] == "alpha" and len(server.session_calls) > before
+    with closing(sqlite3.connect(server.db_path)) as db:
+        station = db.execute("SELECT station FROM profiles WHERE chat_id=?", (OWNER,)).fetchone()
+        assert station == ("beta",)
+    assert any(b["text"] == "Показать все" for row in sessions["reply_markup"]["inline_keyboard"]
+               for b in row)
+    # Old revision must not alter the newly painted message.
+    until_processed(server, server.callback(server.refresh_sessions, "Обновить"))
+    assert server.output.empty()
+    dashboard = click(server, dashboard, "Обновить")
+    assert "…ient-0" in dashboard["text"]
+    assert "Бот подключен" in click(server, sessions, "Назад")["text"]
+    assert server.mutations == mutations
+    click(server, server.command("/station"), "Альфа & <1>")
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory, Harness() as server:
@@ -1032,11 +1133,18 @@ def main():
             "RUST_BOT_REQUIRE_MIGRATED": "0", "RUST_BOT_DB": "data/test.sqlite3",
             "GAME_UPDATES_ENABLED": "false", **fixtures,
         }
+        def exercise_and_prepare(server):
+            exercise(server)
+            refresh_before_restart(server)
+
         def account_with_denied_renewal(server):
+            refresh_after_restart(server)
             current_after_restart(server)
             denied_account_renewal(server, Path(directory) / "data/test.sqlite3")
 
-        for scenario in (exercise, account_with_denied_renewal, denied_account_after_restart):
+        for scenario in (
+            exercise_and_prepare, account_with_denied_renewal, denied_account_after_restart,
+        ):
             with subprocess.Popen([binary], cwd=directory, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as child:
                 try:
