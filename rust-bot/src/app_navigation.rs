@@ -230,9 +230,49 @@ fn consumes_action(data: &str) -> bool {
             | "um"
             | "ua"
             | "ur"
+            | "ub"
             | "ry"
             | "rn"
     )
+}
+
+// The renderer's refresh callback identifies the actual page after clamping or
+// a bulk action. Do not retain the old page just because the action started there.
+fn game_panel_page(view: &View) -> Option<usize> {
+    view.rows.iter().flatten().find_map(|(label, data)| {
+        if label == "Обновить" {
+            data.strip_prefix("up|p=")?.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+// Only successful settings panels have the corresponding explicit controls.
+// Error replies must stay visible and must not be reinterpreted as a successful read.
+fn feedback_read(cmd: &str, view: &View) -> Option<Screen> {
+    let (route, controls): (&str, &[&str]) = match cmd {
+        "feedback_notifications" | "feedback_personal_mode" | "fm" => {
+            ("feedback_notifications", &["fm", "fc"])
+        }
+        "feedback_channel"
+        | "feedback_channel_mode"
+        | "feedback_disconnect"
+        | "fc"
+        | "fcr"
+        | "fcm"
+        | "fcd" => ("feedback_channel", &["fcm", "fcd", "fcb"]),
+        _ => return None,
+    };
+    view.rows
+        .iter()
+        .flatten()
+        .any(|(_, data)| {
+            data.split('|')
+                .next()
+                .is_some_and(|act| controls.contains(&act))
+        })
+        .then(|| Screen::Read(route, String::new()))
 }
 
 fn transition(screens: &[Screen], action: &Action) -> Option<(Vec<Screen>, Selection)> {
@@ -405,7 +445,7 @@ impl App {
                 page: 0,
                 rendered: None,
             }),
-            "feedback_notifications" => screens.push(read("feedback_notifications", args)),
+            "feedback_notifications" => screens.push(read("feedback_notifications", "")),
             "game_mode" | "game_add" | "game_remove" => {
                 screens.push(self.preview_screen(chat, cmd, args).await?);
             }
@@ -439,6 +479,9 @@ impl App {
             Ok(_) => return Err(anyhow::anyhow!("expected inline preview")),
             Err(error) => Self::navigation_error(&error).into(),
         };
+        if let Some(screen) = feedback_read(cmd, &view) {
+            return Ok(screen);
+        }
         Ok(Screen::Cached {
             text: view.text,
             rows: view.rows,
@@ -508,8 +551,8 @@ impl App {
             {
                 return Ok(());
             }
-            // Consume the exact action before invoking the legacy handler. Back only
-            // restores a snapshot and cannot repeat a mutation or a confirmation.
+            // Consume the exact action before invoking the legacy handler. Back
+            // renders the parent without repeating a mutation or a confirmation.
             if consumes_action(data)
                 && let Some(active) = self.nav.get_mut(&(chat, msg))
             {
@@ -534,25 +577,38 @@ impl App {
             };
             let mut screens = frame.screens;
             if let Some(Screen::GameUpdates { page, rendered, .. }) = screens.last_mut() {
-                *page = data
-                    .split('|')
-                    .find_map(|part| part.strip_prefix("p="))
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(*page);
+                *page = game_panel_page(&view).unwrap_or(*page);
                 *rendered = Some((view.text, view.rows));
                 return self
                     .render_navigation(chat, Some(msg), frame.owner, screens, None)
                     .await;
             }
+            let act = data.split('|').next().unwrap_or_default();
             if matches!(screens.last(), Some(Screen::Wizard { .. }))
                 && !self.channel_drafts.contains_key(&chat)
             {
                 screens.pop();
+                // Confirm/cancel returns the personal panel from the legacy handler.
+                // Return to the live channel parent only on success. A stale/denied
+                // reply must remain visible, even if its wizard has disappeared.
+                if feedback_read("feedback_notifications", &view).is_some() {
+                    return self
+                        .render_navigation(chat, Some(msg), frame.owner, screens, None)
+                        .await;
+                }
+            }
+            if let Some(screen) = feedback_read(act, &view) {
+                if *replace {
+                    screens.pop();
+                }
+                screens.push(screen);
                 return self
                     .render_navigation(chat, Some(msg), frame.owner, screens, None)
                     .await;
             }
-            if *replace {
+            // A rejected feedback mutation shows its reply over the live panel.
+            // Back then reloads it without executing the rejected action again.
+            if *replace && !matches!(act, "fm" | "fcm" | "fcd") {
                 screens.pop();
             }
             screens.push(Screen::Cached {
@@ -709,11 +765,12 @@ impl App {
             ),
         };
         let mut layout = layout;
-        let (text, html, index, count) = if matches!(screen, Screen::Read("current", _)) {
-            current_inline_text(&output.text, text_page)
-        } else {
-            inline_text(&output.text, text_page)
-        };
+        let (text, html, index, count) =
+            if matches!(screen, Screen::Read("current" | "promocodes", _)) {
+                current_inline_text(&output.text, text_page)
+            } else {
+                inline_text(&output.text, text_page)
+            };
         let mut text_nav = vec![];
         if index > 0 {
             text_nav.push(("← Текст".into(), Action::TextPage(index - 1)));
@@ -813,6 +870,7 @@ impl App {
                 self.game_notice_command(chat, "game_updates", "", search, *page)
                     .await?
             };
+            *page = game_panel_page(&view).unwrap_or(*page);
             let layout = Self::legacy_layout(&view.rows, &profile.station);
             return Ok((view, layout));
         }
@@ -824,15 +882,15 @@ impl App {
             if *cmd == "account_menu" {
                 rows = vec![
                     vec![(
-                        "Баланс минут".into(),
+                        "Баланс и выплаты".into(),
                         Action::Open(Screen::Read("account", String::new())),
                     )],
                     vec![(
-                        "Статистика".into(),
+                        "Статистика использования".into(),
                         Action::Open(Screen::Read("usage", String::new())),
                     )],
                     vec![(
-                        "Промокоды".into(),
+                        "Неактивированные промокоды".into(),
                         Action::Open(Screen::Read("promocodes", String::new())),
                     )],
                     vec![(
@@ -1063,6 +1121,12 @@ impl App {
                             ("Назад", false) => return None,
                             _ => label.clone(),
                         };
+                        if data == "fc" {
+                            return Some((
+                                label,
+                                Action::Open(Screen::Read("feedback_channel", String::new())),
+                            ));
+                        }
                         let replace = pagination
                             || matches!(
                                 act,
@@ -1073,6 +1137,7 @@ impl App {
                                     | "um"
                                     | "ua"
                                     | "ur"
+                                    | "ub"
                                     | "ry"
                                     | "rn"
                             );

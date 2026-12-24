@@ -127,6 +127,12 @@ confirmation and enable atomically. No setup/test posts. Reject expired, replaye
 foreign-user/account and stale-binding confirmations; remove temporary reply keyboards
 when the wizard ends. Old binding keeps working until replacement is confirmed.
 
+Successful confirmation returns to the current channel panel in the same edited
+message. Personal and channel settings are read again without mutation arguments
+when revisited or reached by Back, including after enabling, disabling or
+disconnecting a channel. Keep a rejected operation's message visible; Back from
+that message reloads settings and never retries the rejected operation.
+
 Desired-state buttons are idempotent. Off retains binding, cancels only its pending
 parts and invalidates in-flight work. Disconnect removes binding and channel state.
 First enable/re-enable/replacement silently baselines only that recipient. A repeated
@@ -173,3 +179,7 @@ permissions loss and suspension, account/token/logout races and restart/migratio
 populated 0004 database. Verify compact personal/channel HTML, star whitespace, URLs,
 long comments and plain fallback. Run full offline pytest, ruff and mypy. Publication
 and production deployment remain a separate action.
+
+### Panel parity
+
+The personal settings show their current state, purpose, connected channel summary, and a labelled synthetic example using the same renderer as real notices. The separate channel settings show the safely verified channel title and state (or not connected), posting/reaction guidance and a channel-specific synthetic example; the channel connection preview uses the same labelled sample. A suspended state gives a truthful general recovery hint when the stored pause reason is unavailable. Existing channel permission and stale callback protections remain in force.

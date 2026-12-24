@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use url::Url;
 
+#[path = "account_view.rs"]
+mod account_view;
 #[path = "app_navigation.rs"]
 mod navigation;
 
@@ -77,6 +79,7 @@ pub struct App {
     username: String,
     pub(crate) bot_id: Option<i64>,
     pub(crate) watcher: Option<Watcher>,
+    pub(crate) game_snapshot_budget: Duration,
     pending: HashMap<u64, Pending>,
     channel_drafts: HashMap<i64, ChannelDraft>,
     counter: u64,
@@ -163,6 +166,7 @@ impl App {
             username,
             bot_id,
             watcher,
+            game_snapshot_budget: Duration::from_secs(30),
             pending: HashMap::new(),
             channel_drafts: HashMap::new(),
             counter: chrono::Utc::now().timestamp_micros() as u64,
@@ -361,6 +365,7 @@ impl App {
                 }
             }
             "un" | "up" => ("game_updates", ""),
+            "ub" => ("game_bulk", ""),
             "um" => match (values.get("c"), values.get("m")) {
                 (Some(&mode), None) | (None, Some(&mode))
                     if matches!(mode, "off" | "all" | "all_supported" | "selected") =>
@@ -444,7 +449,7 @@ impl App {
         if let Some(search) = game_search
             && matches!(
                 cmd,
-                "game_updates" | "game_mode" | "game_add" | "game_remove"
+                "game_updates" | "game_mode" | "game_add" | "game_remove" | "game_bulk"
             )
         {
             return Ok(self
@@ -584,7 +589,7 @@ impl App {
         let _ = self.clear_channel_picker(chat).await;
         let title = html(&title.chars().take(255).collect::<String>());
         Ok(Some(View {
-            text: format!("<b>Подключение канала отзывов</b>\n{title}\n\nПример: ⭐⭐⭐⭐☆\nХорошая сессия\n\nПосле включения будут публиковаться только новые отзывы."),
+            text: format!("<b>Подключение канала отзывов</b>\n{title}\n\n{}\n\nПосле включения будут публиковаться только новые отзывы.", crate::notices::feedback_example(true)),
             rows:vec![
                 vec![button("Включить публикацию", format!("fcc|d={nonce}"))],
                 vec![button("Выбрать другой", "fcb")],
@@ -655,6 +660,7 @@ impl App {
                 | "game_mode"
                 | "game_add"
                 | "game_remove"
+                | "game_bulk"
         ) {
             return Ok(self.notice_command(chat, cmd, args, page).await?.into());
         }
@@ -664,7 +670,23 @@ impl App {
                     "Команды:\n{}",
                     COMMANDS
                         .iter()
-                        .map(|(c, d)| format!("/{c} - {d}"))
+                        .map(|(c, d)| {
+                            let suffix = match *c {
+                                "token" => " &lt;token&gt;",
+                                "limit" => " &lt;N&gt;",
+                                "game_updates" => " [название]",
+                                "promocode" => " &lt;minutes&gt;",
+                                "server_description" => " &lt;text&gt;",
+                                _ => "",
+                            };
+                            let desc = match *c {
+                                "game_updates" => "Настройка сводок обновлений игр и лаунчеров",
+                                "limit" => "Лимит сессий 1..100",
+                                _ => d,
+                            };
+                            format!("/{c}{suffix} - {desc}")
+                        })
+                        .chain(std::iter::once("Совместимость: /station all, /sessions short, /export ..., /dump..., /game...".into()))
                         .collect::<Vec<_>>()
                         .join("\n")
                 )
@@ -759,12 +781,54 @@ impl App {
             return Ok(View {
                 text: "Меню аккаунта".into(),
                 rows: vec![
-                    vec![button("Баланс минут", "ab")],
-                    vec![button("Статистика", "au")],
-                    vec![button("Промокоды", "ap")],
+                    vec![button("Баланс и выплаты", "ab")],
+                    vec![button("Статистика использования", "au")],
+                    vec![button("Неактивированные промокоды", "ap")],
                 ],
             }
             .into());
+        }
+        let timezone = profile
+            .timezone
+            .as_deref()
+            .and_then(|tz| tz.parse().ok())
+            .unwrap_or_else(view::timezone);
+        // Merchant-only accounting reads do not depend on the station API.
+        // Keep them in the bound authenticated client, which persists a verified
+        // renewal before retrying and revokes rejected credentials.
+        match cmd {
+            "account" => {
+                let owner = id(owner)?;
+                let stats = client
+                    .read(
+                        &format!("/accounting/prepaid/prepaid_stats4merchant/{owner}"),
+                        &[],
+                        true,
+                    )
+                    .await?;
+                let deals = client
+                    .read("/accounting/tinkoff/prepaid/getOpenedDeals", &[], true)
+                    .await?;
+                let settlements = client
+                    .read(
+                        &format!("/accounting/prepaid/list4merchant/{owner}"),
+                        &[],
+                        true,
+                    )
+                    .await?;
+                return Ok(account_view::billing(&stats, &deals, &settlements, timezone).into());
+            }
+            "promocodes" => {
+                let data = client
+                    .read(
+                        "/accounting/prepaid/list_unused_promocodes/false",
+                        &[],
+                        true,
+                    )
+                    .await?;
+                return Ok(account_view::unused_promocodes(&data, owner, timezone).into());
+            }
+            _ => {}
         }
         let stations = client.stations(owner).await?;
         let station = profile
@@ -784,16 +848,13 @@ impl App {
                     | "disabled"
                     | "current"
                     | "stations"
+                    | "usage"
+                    | "promocode"
             )
         {
             return Ok(view::NO_STATION.into());
         }
         let selected = station.map(|s| s.uuid.as_str());
-        let timezone = profile
-            .timezone
-            .as_deref()
-            .and_then(|tz| tz.parse().ok())
-            .unwrap_or_else(view::timezone);
         let open = match cmd {
             "start" => view::start(&stations, selected, profile.limit).into(),
             "station" if args != "all" => view::picker(&stations, page, false, false).into(),
@@ -862,29 +923,8 @@ impl App {
                             true,
                         )
                         .await?;
-                    let entries = endpoints
-                        .as_array()
-                        .context("invalid endpoints")?
-                        .iter()
-                        .filter_map(|v| {
-                            let endpoint = v["address"]
-                                .as_str()
-                                .or(v["host"].as_str())
-                                .or(v["ip"].as_str())
-                                .or(v["endpoint"].as_str())?;
-                            Some(html(endpoint))
-                        })
-                        .collect::<Vec<_>>();
-                    out.push(format!(
-                        "{}\n{}\n{}",
-                        html(&s.name),
-                        html(s.city_name.as_deref().unwrap_or_default()),
-                        if entries.is_empty() {
-                            "Endpoints не найдены.".into()
-                        } else {
-                            entries.join("\n")
-                        }
-                    ));
+                    let entries = endpoints.as_array().context("invalid endpoints")?;
+                    out.push(view::station_endpoints(s, entries));
                 }
                 if out.is_empty() {
                     "Станции не найдены.".into()
@@ -892,132 +932,18 @@ impl App {
                     out.join("\n\n").into()
                 }
             }
-            "account" => {
-                let owner = id(owner)?;
-                let stats = client
-                    .read(
-                        &format!("/accounting/prepaid/prepaid_stats4merchant/{owner}"),
-                        &[],
-                        true,
-                    )
-                    .await?;
-                let deals = client
-                    .read("/accounting/tinkoff/prepaid/getOpenedDeals", &[], true)
-                    .await?;
-                let settlements = client
-                    .read(
-                        &format!("/accounting/prepaid/list4merchant/{owner}"),
-                        &[],
-                        true,
-                    )
-                    .await?;
-                let mut lines = vec!["Аккаунт".to_string(), "".into(), "Минуты".into()];
-                for (key, label) in [
-                    ("allowed_to_sell_minutes", "Доступно к продаже"),
-                    ("sold_minutes", "Продано"),
-                    ("used_minutes", "Использовано"),
-                    ("balance", "Баланс минут"),
-                ] {
-                    lines.push(format!("{label}: {}", Self::display_scalar(&stats[key])));
-                }
-                lines.extend(["".into(), "Открытые выплаты".into()]);
-                if let Some(deals) = deals.as_array().filter(|x| !x.is_empty()) {
-                    for deal in deals.iter().take(5) {
-                        lines.push(format!(
-                            "{} · выплата {} · сумма {}",
-                            Self::timestamp(&deal["created_on"]),
-                            Self::display_scalar(&deal["payout"]),
-                            Self::display_scalar(&deal["sum"])
-                        ));
-                    }
-                } else {
-                    lines.push("Нет открытых выплат.".into());
-                }
-                lines.extend(["".into(), "Последние операции с минутами".into()]);
-                if let Some(rows) = settlements.as_array().filter(|x| !x.is_empty()) {
-                    for row in rows.iter().take(5) {
-                        lines.push(format!(
-                            "{} · {} мин",
-                            Self::timestamp(&row["created_on"]),
-                            row["playtime_msecs"].as_i64().unwrap_or_default() / 60_000
-                        ));
-                    }
-                } else {
-                    lines.push("Операций нет.".into());
-                }
-                lines
-                    .join(
-                        "
-",
-                    )
-                    .into()
-            }
             "usage" => {
                 let data = client
                     .read("/accounting/statistics/myserverusageprepared", &[], true)
                     .await?;
-                let mut lines = vec!["Статистика использования".into(), "".into()];
-                for (key, label) in [
-                    ("todayStat", "Сегодня"),
-                    ("weekStat", "Неделя"),
-                    ("monthStat", "Месяц"),
-                ] {
-                    let total = &data[key]["totalStat"];
-                    lines.push(format!(
-                        "{label}: {} сессий · {} мин",
-                        Self::display_scalar(&total["sessionCount"]),
-                        total["totalMsecs"].as_i64().unwrap_or_default() / 60_000
-                    ));
-                }
-                for (key, title) in [
-                    ("perServerStats", "Топ станций за месяц"),
-                    ("perGameStats", "Топ игр за месяц"),
-                ] {
-                    lines.push(format!(
-                        "
-{title}"
-                    ));
-                    if let Some(items) = data["monthStat"][key].as_object() {
-                        let mut items = items.iter().collect::<Vec<_>>();
-                        items.sort_by_key(|(_, v)| {
-                            std::cmp::Reverse(v["totalMsecs"].as_i64().unwrap_or_default())
-                        });
-                        for (id, row) in items.into_iter().take(5) {
-                            let name = stations
-                                .iter()
-                                .find(|s| &s.uuid == id)
-                                .map(|s| s.name.as_str())
-                                .or(self.catalog.get(id).map(String::as_str))
-                                .unwrap_or(id);
-                            lines.push(format!(
-                                "{} · {} мин",
-                                html(name),
-                                row["totalMsecs"].as_i64().unwrap_or_default() / 60_000
-                            ));
-                        }
-                    }
-                }
-                lines
-                    .join(
-                        "
-",
-                    )
-                    .into()
-            }
-            "promocodes" => {
-                let data = client
-                    .read(
-                        "/accounting/prepaid/list_unused_promocodes/false",
-                        &[],
-                        true,
-                    )
-                    .await?;
-                format!(
-                    "Неактивированные промокоды
-{}",
-                    Self::account_fields("promocodes", &data)
-                )
-                .into()
+                let fetched;
+                let catalog = if self.catalog.is_empty() {
+                    fetched = Self::products(client).await.unwrap_or_default();
+                    &fetched
+                } else {
+                    &self.catalog
+                };
+                account_view::usage(&data, &stations, catalog).into()
             }
             "disabled" => {
                 let mut lines = Vec::new();
@@ -1386,59 +1312,6 @@ impl App {
         v["enabled"].as_bool().or(v["is_enabled"].as_bool())
     }
 
-    fn display_scalar(v: &Value) -> String {
-        match v {
-            Value::Number(n) => n.to_string(),
-            Value::String(s) => html(&s.chars().take(100).collect::<String>()),
-            _ => "—".into(),
-        }
-    }
-    fn timestamp(v: &Value) -> String {
-        v.as_i64().map(view::stamp).unwrap_or_default()
-    }
-    fn account_fields(kind: &str, value: &Value) -> String {
-        let keys: &[&str] = match kind {
-            "account" => &[
-                "total_money",
-                "amount",
-                "balance",
-                "available_balance",
-                "total_msecs",
-                "available_msecs",
-                "used_msecs",
-                "left_msecs",
-            ],
-            "usage" => &["total", "sessions", "total_msecs", "total_hours", "summary"],
-            _ => &["promocode", "code", "playtime_msecs", "minutes"],
-        };
-        fn safe(v: &Value) -> Option<String> {
-            if let Some(n) = v.as_i64() {
-                Some(n.to_string())
-            } else if let Some(s) = v.as_str() {
-                Some(html(&s.chars().take(140).collect::<String>()))
-            } else {
-                None
-            }
-        }
-        let data = if let Some(items) = value.as_array().or(value["promocodes"].as_array()) {
-            items.iter().take(15).collect::<Vec<_>>()
-        } else {
-            vec![value]
-        };
-        let lines = data
-            .iter()
-            .flat_map(|v| {
-                keys.iter()
-                    .filter_map(|k| safe(&v[*k]).map(|s| format!("{k}: {s}")))
-            })
-            .collect::<Vec<_>>();
-        if lines.is_empty() {
-            "Нет данных для отображения.".into()
-        } else {
-            lines.join("\n")
-        }
-    }
-
     async fn management(
         &self,
         st: &Station,
@@ -1683,11 +1556,12 @@ impl App {
                         None,
                     )
                     .await?;
-                format!(
-                    "Промокод выпущен:\n{}",
-                    Self::account_fields("promocodes", &result)
-                )
-                .into()
+                let timezone = profile
+                    .timezone
+                    .as_deref()
+                    .and_then(|tz| tz.parse().ok())
+                    .unwrap_or_else(view::timezone);
+                account_view::issued_promocodes(&result, &owner, minutes, timezone).into()
             }
         };
         Ok(result)

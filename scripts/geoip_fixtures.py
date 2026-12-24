@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import struct
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -32,7 +33,11 @@ def _city(en: str, ru: str | None = None) -> bytes:
     names = {"en": _text(en)}
     if ru:
         names["ru"] = _text(ru)
-    return _map(city=_map(names=_map(**names)))
+    return _map(
+        city=_map(names=_map(**names)),
+        location=_map(latitude=_header(3, 8) + struct.pack(">d", 0.0),
+                      longitude=_header(3, 8) + struct.pack(">d", 1.0)),
+    )
 
 
 def _asn(organization: str) -> bytes:
