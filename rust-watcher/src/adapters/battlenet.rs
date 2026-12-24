@@ -70,6 +70,66 @@ fn decode(raw: &[u8]) -> Result<Observation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Synthetic projection of the public versions table. Routing and product
+    // configurations can rotate independently of the executable build.
+    fn versions_row(
+        version: &str,
+        build: u32,
+        config: &str,
+        cdn: &str,
+        product: &str,
+    ) -> Observation {
+        let header = "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16";
+        let row = format!("{header}\n## seqn = 1\neu|{config}|{cdn}|{build}|{version}|{product}\n");
+        decode(row.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn routing_and_product_config_changes_are_not_build_changes() {
+        let build = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let cdn = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let product = "cccccccccccccccccccccccccccccccc";
+        let rotated = "dddddddddddddddddddddddddddddddd";
+        let original = versions_row("1.2.3", 42, build, cdn, product);
+        let cdn_only = versions_row("1.2.3", 42, build, rotated, product);
+        let product_only = versions_row("1.2.3", 42, build, cdn, rotated);
+        assert_eq!(original.fingerprint, format!("42:{build}"));
+        assert_eq!(original.fingerprint, cdn_only.fingerprint);
+        assert_eq!(original.fingerprint, product_only.fingerprint);
+        assert_eq!(original.version, cdn_only.version);
+        assert_eq!(original.version, product_only.version);
+        let changed = versions_row("1.2.4", 43, rotated, cdn, product);
+        assert_eq!(changed.fingerprint, format!("43:{rotated}"));
+        assert_ne!(original.fingerprint, changed.fingerprint);
+    }
+
+    #[test]
+    fn display_version_is_not_derived_from_build_id() {
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let observation = versions_row("1.1.3.1279292", 1279293, hash, hash, hash);
+        assert_eq!(observation.version, "1.1.3.1279292");
+        assert_eq!(observation.fingerprint, format!("1279293:{hash}"));
+    }
+
+    #[test]
+    fn candidate_codes_and_non_retail_channels_remain_unadmitted() {
+        for code in [
+            "wow_anniversary",
+            "auks",
+            "nina",
+            "lazr",
+            "fore",
+            "forec",
+            "forev1",
+            "viper",
+            "viperdev",
+            "viperv1",
+            "zeus",
+        ] {
+            assert!(!supported(code), "{code}");
+        }
+    }
+
     #[test]
     fn distinguishes_region_and_build_config() {
         let header = "Region!STRING:0|BuildId!DEC:4|BuildConfig!HEX:16|VersionsName!STRING:0";

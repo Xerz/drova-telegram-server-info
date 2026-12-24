@@ -195,6 +195,70 @@ mod tests {
         assert!(observation(&json!({})).is_err());
     }
 
+    #[test]
+    fn published_game_isolated_from_editor_and_preload() {
+        // Synthetic mixed response: shared display version is not a shared
+        // artifact. Neither an editor patch nor a future game preload alerts.
+        let game = json!({
+            "appName": "Fortnite",
+            "labelName": "Live-Windows",
+            "buildVersion": "++Fortnite+Release-1.0-CL-100-Windows",
+            "hash": "a".repeat(40),
+            "isPreloaded": false,
+        });
+        let mut editor = game.clone();
+        editor["appName"] = json!("Fortnite_Studio");
+        editor["hash"] = json!("b".repeat(40));
+        let mut preload = game.clone();
+        preload["labelName"] = json!("Preload-Windows");
+        preload["isPreloaded"] = json!(true);
+        preload["buildVersion"] = json!("++Fortnite+Release-1.1-CL-200-Windows");
+        preload["hash"] = json!("c".repeat(40));
+        let initial = observation(&json!({"elements": [game.clone()]})).unwrap();
+        assert_eq!(
+            observation(&json!({"elements": [editor.clone(), game.clone(), preload.clone()]}))
+                .unwrap(),
+            initial
+        );
+        editor["hash"] = json!("d".repeat(40));
+        preload["hash"] = json!("e".repeat(40));
+        assert_eq!(
+            observation(&json!({"elements": [preload.clone(), editor.clone(), game.clone()]}))
+                .unwrap(),
+            initial
+        );
+        assert_eq!(
+            observation(&json!({"elements": [editor.clone()]})).unwrap_err(),
+            "epic_target_missing"
+        );
+        assert_eq!(
+            observation(&json!({"elements": [preload.clone()]})).unwrap_err(),
+            "epic_target_missing"
+        );
+        assert_eq!(
+            observation(&json!({"elements": [editor.clone(), preload.clone()]})).unwrap_err(),
+            "epic_target_missing"
+        );
+        preload["labelName"] = json!("Live-Windows");
+        assert_eq!(
+            observation(&json!({"elements": [preload.clone()]})).unwrap_err(),
+            "epic_publication_unconfirmed"
+        );
+        assert_eq!(
+            observation(&json!({"elements": [game.clone(), preload]})).unwrap_err(),
+            "epic_target_missing"
+        );
+        let mut changed_game = game;
+        changed_game["hash"] = json!("f".repeat(40));
+        let changed = observation(&json!({"elements": [editor, changed_game]})).unwrap();
+        assert_eq!(changed.version, initial.version);
+        assert_ne!(changed.fingerprint, initial.fingerprint);
+        assert_eq!(
+            changed.fingerprint,
+            format!("{}:{}", initial.version, "f".repeat(40))
+        );
+    }
+
     type Reply = (u16, &'static str, String);
     type Queue = Arc<Mutex<VecDeque<Reply>>>;
 
