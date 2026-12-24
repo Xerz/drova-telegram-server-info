@@ -98,6 +98,16 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let test_game_budget = if matches!(telegram.base.host(), Some(Host::Ipv4(ip)) if ip.is_loopback())
+        && matches!(drova_base.host(), Some(Host::Ipv4(ip)) if ip.is_loopback())
+    {
+        env::var("RUST_PORT_TEST_GAME_SNAPSHOT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| (100..=30_000).contains(&ms))
+    } else {
+        None
+    };
     let mut app = App::new(
         store,
         telegram,
@@ -107,6 +117,9 @@ async fn main() -> Result<()> {
         me["id"].as_i64(),
         watcher,
     );
+    if let Some(ms) = test_game_budget {
+        app.game_snapshot_budget = Duration::from_millis(ms);
+    }
     let mut notice_timer = tokio::time::interval(Duration::from_secs(test_interval.unwrap_or(60)));
     notice_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     'worker: loop {

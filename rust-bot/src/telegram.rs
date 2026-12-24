@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, bail};
 use drova_telegram_rust::release::Effects;
 use drova_telegram_rust::view::View;
+use hmac::{Hmac, Mac};
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use url::Url;
 
 pub struct Telegram {
@@ -31,6 +33,18 @@ impl Telegram {
             token,
             effects,
         })
+    }
+    // Domain-separated, stable across process restarts. Only read-only navigation
+    // descriptors use this authenticator; the bot token never enters callback data.
+    pub(crate) fn refresh_mac(&self, chat: i64, owner: &str, body: &[u8]) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes())
+            .expect("HMAC accepts any key length");
+        mac.update(b"drova-read-only-refresh-v1\0");
+        mac.update(&chat.to_be_bytes());
+        mac.update(&(owner.len() as u64).to_be_bytes());
+        mac.update(owner.as_bytes());
+        mac.update(body);
+        mac
     }
     fn url(&self, action: &str) -> Result<Url> {
         Ok(self.base.join(&format!("/bot{}/{action}", self.token))?)

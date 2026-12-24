@@ -62,9 +62,30 @@ a refresh button; unknown coverage is not shown as a successful zero count. The
 Rust inline panel preserves its search and page during navigation and refresh.
 
 The game panel sorts saved manual selections first (each group alphabetically), even
-when All or Off is active. Manual add/remove changes only the saved set; selecting a
-mode explicitly activates it. Existing choices keep activation timestamps and pending
+when All or Off is active. "Добавить игры моих станций в выбранные" takes a one-time
+union of supported games explicitly enabled on any merchant-owned station. A complete
+authenticated station/product snapshot and a mapping from the watcher’s current public
+catalog are required; a partial/invalid snapshot does not edit selection. Merchant reads
+(including retry delays and response bodies) share a 30-second deadline. A confirmed
+token renewal already in flight is allowed to finish and is persisted even if the
+deadline expires; no further station reads are started. On failure the panel offers
+a retry without changing selections, cursor or pending notifications. Hidden/offline
+stations and enabled games that are unpublished/unavailable are included. Unknown
+products are not matched by title. The button adds without deleting prior choices or
+switching the mode; manual add/remove works the same way. An explicit mode selection can
+activate the chosen games. Existing choices keep activation timestamps and pending
 notifications on additive edits. An idempotent repeat does not reset cursor or activation.
+A successful bulk add that changes the saved list returns to page 1 of the current
+search, so newly selected games appear first. Failure or no-op preserves the page.
+When the catalog mapping is absent, invalid or stale, the bulk action is unavailable;
+manual choices still work and stale bulk callbacks never read private station data.
+A renewal uses the bound credential guard and persists a verified replacement
+before the single retry; denied or unconfirmed rotation needs reconnect, not a replay.
+When a shared launcher/resource game is removed in selected mode, retain its queued
+non-exact event only if another still-selected related game was active strictly
+before that event's observation (same millisecond boundary as ingress). Unknown
+or malformed relation metadata and already accepted exact parts are not guessed.
+The automatic station-following mode is not part of this one-time selection feature.
 
 The explicit Off action remains available even when the watcher catalogue is
 unavailable. It ends the current notification period locally, preserves the saved

@@ -3,6 +3,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refresh_descriptor_stays_within_telegram_limit_and_roundtrips_exact_station() {
+        let cases = [
+            Screen::Read("current", String::new()),
+            Screen::Sessions {
+                short: false,
+                page: 0,
+                station: None,
+            },
+            Screen::Sessions {
+                short: true,
+                page: 19,
+                station: Some("synthetic-station1".into()),
+            },
+            Screen::Sessions {
+                short: true,
+                page: 19,
+                station: Some("12345678-9abc-4def-8123-456789abcdef".into()),
+            },
+        ];
+        for screen in cases {
+            let body = refresh_body(u64::MAX, &screen).unwrap();
+            assert_eq!(decode_refresh_body(&body), Some((u64::MAX, screen)));
+            let mut payload = body.clone();
+            payload.extend([0; REFRESH_TAG]);
+            assert!(REFRESH_PREFIX.len() + URL_SAFE_NO_PAD.encode(payload).len() <= 64);
+            assert!(decode_refresh_body(&body[..8]).is_none());
+        }
+        assert!(refresh_body(1, &Screen::Main).is_none());
+        assert!(
+            refresh_body(
+                1,
+                &Screen::Sessions {
+                    short: false,
+                    page: 100,
+                    station: None,
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            refresh_body(
+                1,
+                &Screen::Sessions {
+                    short: false,
+                    page: 0,
+                    station: Some("not-a-canonical-uuid-identifier".into()),
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn read_only_refresh_survives_expired_frame_but_not_superseded_revision() {
+        let screen = Screen::Sessions {
+            short: true,
+            page: 2,
+            station: Some("alpha".into()),
+        };
+        let frame = Frame {
+            owner: Some("test-owner".into()),
+            revision: 42,
+            created: Instant::now() - Duration::from_secs(3601),
+            screens: vec![Screen::Main, screen.clone()],
+            actions: vec![Action::Refresh, Action::Back],
+        };
+        assert!(frame.created.elapsed() > Duration::from_secs(3600));
+        assert_eq!(
+            refresh_screens(Some(&frame), "test-owner", 42, screen.clone(), false),
+            Some(frame.screens.clone())
+        );
+        assert!(refresh_screens(Some(&frame), "test-owner", 41, screen.clone(), true).is_none());
+        assert!(refresh_screens(Some(&frame), "other-owner", 42, screen.clone(), true).is_none());
+        assert!(refresh_screens(None, "test-owner", 42, screen.clone(), false).is_none());
+        assert_eq!(
+            refresh_screens(None, "test-owner", 42, screen, true),
+            Some(frame.screens)
+        );
+    }
+
+    #[test]
     fn inline_budget_preserves_complete_unicode() {
         let source = format!("<pre>{}tail</pre>", "😀".repeat(3000));
         let (first, html, page, total) = inline_text(&source, 0);
@@ -144,6 +225,170 @@ pub(super) struct Frame {
     actions: Vec<Action>,
 }
 
+// Telegram allows only 64 bytes of callback data. A signed, compact read-only
+// descriptor fits even with a station UUID; ordinary actions still use the
+// in-memory revision and cannot be recovered after expiry or restart.
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::Mac;
+
+// An older binary sees an invalid nv revision and leaves the message intact.
+pub(super) const REFRESH_PREFIX: &str = "nv|r";
+const REFRESH_TAG: usize = 16;
+pub(super) const EXPIRED_MENU: &str = "Меню устарело. Откройте его заново командой.";
+
+fn station_uuid(bytes: &[u8]) -> Option<String> {
+    let bytes: &[u8; 16] = bytes.try_into().ok()?;
+    let hex = format!("{:032x}", u128::from_be_bytes(*bytes));
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+fn refresh_body(revision: u64, screen: &Screen) -> Option<Vec<u8>> {
+    let mut body = revision.to_be_bytes().to_vec();
+    match screen {
+        Screen::Read("current", _) => body.extend([0, 0]),
+        Screen::Sessions {
+            short,
+            page,
+            station,
+        } => {
+            if *page >= 100 {
+                return None;
+            }
+            body.extend([if *short { 2 } else { 1 }, u8::try_from(*page).ok()?]);
+            match station {
+                None => body.push(0),
+                Some(id) if !id.is_empty() && id.len() <= 18 => {
+                    body.push(1);
+                    body.extend(id.as_bytes());
+                }
+                Some(id) => {
+                    let hex = id.replace('-', "");
+                    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let raw = u128::from_str_radix(&hex, 16).ok()?.to_be_bytes();
+                    // Preserve the exact identity, never canonicalize an opaque id.
+                    if station_uuid(&raw).as_ref() != Some(id) {
+                        return None;
+                    }
+                    body.push(2);
+                    body.extend(raw);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(body)
+}
+
+fn decode_refresh_body(body: &[u8]) -> Option<(u64, Screen)> {
+    let revision = u64::from_be_bytes(body.get(..8)?.try_into().ok()?);
+    let route = *body.get(8)?;
+    let page = *body.get(9)? as usize;
+    let screen = match (route, body.get(10..)?) {
+        (0, []) if page == 0 => Screen::Read("current", String::new()),
+        (1 | 2, station) if page < 100 => {
+            let station = match station {
+                [0] => None,
+                [1, id @ ..] if !id.is_empty() && id.len() <= 18 => {
+                    Some(std::str::from_utf8(id).ok()?.to_owned())
+                }
+                [2, id @ ..] => Some(station_uuid(id)?),
+                _ => return None,
+            };
+            Screen::Sessions {
+                short: route == 2,
+                page,
+                station,
+            }
+        }
+        _ => return None,
+    };
+    Some((revision, screen))
+}
+
+fn refresh_code(
+    telegram: &Telegram,
+    chat: i64,
+    owner: &str,
+    revision: u64,
+    screen: &Screen,
+) -> Option<String> {
+    let mut body = refresh_body(revision, screen)?;
+    let tag = telegram
+        .refresh_mac(chat, owner, &body)
+        .finalize()
+        .into_bytes();
+    body.extend_from_slice(&tag[..REFRESH_TAG]);
+    let code = format!("{REFRESH_PREFIX}{}", URL_SAFE_NO_PAD.encode(body));
+    (code.len() <= 64).then_some(code)
+}
+
+fn verified_refresh(
+    telegram: &Telegram,
+    chat: i64,
+    owner: &str,
+    data: &str,
+) -> Option<(u64, Screen)> {
+    if data.len() > 64 {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(data.strip_prefix(REFRESH_PREFIX)?)
+        .ok()?;
+    let (body, tag) = bytes.split_at_checked(bytes.len().checked_sub(REFRESH_TAG)?)?;
+    telegram
+        .refresh_mac(chat, owner, body)
+        .verify_truncated_left(tag)
+        .ok()?;
+    decode_refresh_body(body)
+}
+
+// For a lost frame, require the Telegram-supplied message's own current
+// keyboard. CallbackQuery.data itself is untrusted and may be transplanted.
+fn message_has_refresh(message: &Value, bot_id: Option<i64>, data: &str) -> bool {
+    bot_id.is_some()
+        && message["from"]["id"].as_i64() == bot_id
+        && message["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .any(|b| b["text"] == "Обновить" && b["callback_data"].as_str() == Some(data))
+            })
+}
+
+fn refresh_screens(
+    frame: Option<&Frame>,
+    owner: &str,
+    revision: u64,
+    screen: Screen,
+    has_keyboard: bool,
+) -> Option<Vec<Screen>> {
+    if let Some(frame) = frame {
+        // Even expired frames must reject a superseded revision. Refresh
+        // has no state writes; don't impose the mutation lifetime on it.
+        if frame.revision != revision
+            || frame.owner.as_deref() != Some(owner)
+            || !frame.actions.iter().any(|a| matches!(a, Action::Refresh))
+            || frame.screens.last() != Some(&screen)
+        {
+            return None;
+        }
+        Some(frame.screens.clone())
+    } else {
+        has_keyboard.then(|| vec![Screen::Main, screen])
+    }
+}
+
 type Selection = Option<Option<String>>;
 type Layout = Vec<Vec<(String, Action)>>;
 
@@ -230,9 +475,22 @@ fn consumes_action(data: &str) -> bool {
             | "um"
             | "ua"
             | "ur"
+            | "ub"
             | "ry"
             | "rn"
     )
+}
+
+// The renderer's refresh callback identifies the actual page after clamping or
+// a bulk action. Do not retain the old page just because the action started there.
+fn game_panel_page(view: &View) -> Option<usize> {
+    view.rows.iter().flatten().find_map(|(label, data)| {
+        if label == "Обновить" {
+            data.strip_prefix("up|p=")?.parse().ok()
+        } else {
+            None
+        }
+    })
 }
 
 // Only successful settings panels have the corresponding explicit controls.
@@ -368,7 +626,7 @@ impl App {
                 station: profile.station.clone(),
             }),
             "station" => screens.push(read("station", args)),
-            "current" => screens.push(read("current", args)),
+            "current" => screens.push(read("current", "")),
             "station_manage" => screens.extend([read("current", ""), read("station_manage", args)]),
             "manage" => {
                 screens.extend([read("current", ""), read("station_manage", "")]);
@@ -484,6 +742,49 @@ impl App {
         }
     }
 
+    pub(super) fn expired_navigation(&self, chat: i64, message: Option<i64>) -> bool {
+        message
+            .and_then(|id| self.nav.get(&(chat, id)))
+            .is_none_or(|frame| frame.created.elapsed() >= Duration::from_secs(3600))
+    }
+
+    pub(super) async fn refresh_navigation_callback(
+        &mut self,
+        chat: i64,
+        message: &Value,
+        callback: &Value,
+        data: &str,
+    ) -> Result<()> {
+        let profile = self.store.profile(chat)?;
+        let target = (|| {
+            let msg = message["message_id"].as_i64().filter(|id| *id > 0)?;
+            let owner = profile.owner.as_deref()?;
+            profile.token.as_ref()?;
+            let (revision, screen) = verified_refresh(&self.telegram, chat, owner, data)?;
+            let frame = self.nav.get(&(chat, msg));
+            let screens = refresh_screens(
+                frame,
+                owner,
+                revision,
+                screen,
+                frame.is_none() && message_has_refresh(message, self.bot_id, data),
+            )?;
+            Some((msg, screens))
+        })();
+        if let Some(cid) = callback["id"].as_str() {
+            let mut answer = json!({"callback_query_id":cid});
+            if target.is_none() {
+                answer["text"] = EXPIRED_MENU.into();
+            }
+            let _ = self.telegram.call("answerCallbackQuery", &answer).await;
+        }
+        let Some((msg, screens)) = target else {
+            return Ok(());
+        };
+        self.render_navigation(chat, Some(msg), profile.owner, screens, None)
+            .await
+    }
+
     pub(super) async fn navigation_callback(
         &mut self,
         chat: i64,
@@ -564,11 +865,7 @@ impl App {
             };
             let mut screens = frame.screens;
             if let Some(Screen::GameUpdates { page, rendered, .. }) = screens.last_mut() {
-                *page = data
-                    .split('|')
-                    .find_map(|part| part.strip_prefix("p="))
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(*page);
+                *page = game_panel_page(&view).unwrap_or(*page);
                 *rendered = Some((view.text, view.rows));
                 return self
                     .render_navigation(chat, Some(msg), frame.owner, screens, None)
@@ -777,13 +1074,22 @@ impl App {
         }
         self.counter = self.counter.wrapping_add(1);
         let revision = self.counter;
+        let durable = owner_at_open
+            .as_deref()
+            .and_then(|owner| refresh_code(&self.telegram, chat, owner, revision, screens.last()?));
         let mut actions = Vec::new();
         output.rows = layout
             .into_iter()
             .map(|row| {
                 row.into_iter()
                     .map(|(label, action)| {
-                        let code = format!("nv|{revision}|{}", actions.len());
+                        let code = if matches!(action, Action::Refresh) {
+                            durable
+                                .clone()
+                                .unwrap_or_else(|| format!("nv|{revision}|{}", actions.len()))
+                        } else {
+                            format!("nv|{revision}|{}", actions.len())
+                        };
                         if let Action::Legacy { data, .. } = &action
                             && let Some(seq) = data
                                 .strip_prefix("ry|d=")
@@ -861,6 +1167,7 @@ impl App {
                 self.game_notice_command(chat, "game_updates", "", search, *page)
                     .await?
             };
+            *page = game_panel_page(&view).unwrap_or(*page);
             let layout = Self::legacy_layout(&view.rows, &profile.station);
             return Ok((view, layout));
         }
@@ -869,6 +1176,13 @@ impl App {
                 return Ok((View::default(), vec![]));
             };
             let mut rows = Self::legacy_layout(&view.rows, &profile.station);
+            if *cmd == "current" {
+                for (_, action) in rows.iter_mut().flatten() {
+                    if matches!(action, Action::Legacy { data, .. } if data == "cr") {
+                        *action = Action::Refresh;
+                    }
+                }
+            }
             if *cmd == "account_menu" {
                 rows = vec![
                     vec![(
@@ -1127,6 +1441,7 @@ impl App {
                                     | "um"
                                     | "ua"
                                     | "ur"
+                                    | "ub"
                                     | "ry"
                                     | "rn"
                             );

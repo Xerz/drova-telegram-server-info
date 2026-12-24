@@ -28,12 +28,14 @@ impl Store {
     }
 
     pub fn catalog_failed(&mut self) {
+        self.2 = None;
         if let Some(progress) = &mut self.1 {
             progress.catalog_failed = true;
         }
     }
 
     pub fn storage_failed(&mut self) {
+        self.2 = None;
         if let Some(progress) = &mut self.1 {
             progress.storage_failed = true;
             progress.observed.clear();

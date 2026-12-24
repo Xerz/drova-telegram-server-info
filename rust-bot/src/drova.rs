@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::future::Future;
+use tokio::time::Instant;
 use url::Url;
 
 #[derive(Clone, Deserialize)]
@@ -235,33 +237,87 @@ impl<'a> Drova<'a> {
     }
 
     pub async fn read(&mut self, path: &str, query: &[(&str, &str)], auth: bool) -> Result<Value> {
+        self.read_with_deadline(path, query, auth, None).await
+    }
+
+    pub async fn read_until(
+        &mut self,
+        path: &str,
+        query: &[(&str, &str)],
+        deadline: Instant,
+    ) -> Result<Value> {
+        self.read_with_deadline(path, query, true, Some(deadline))
+            .await
+    }
+
+    // Deadline only cancels GETs, their bodies, and retry delays, never a renewal.
+    async fn before_deadline<T>(
+        deadline: Option<Instant>,
+        future: impl Future<Output = T>,
+    ) -> Result<T> {
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                bail!("Drova read deadline exceeded");
+            }
+            tokio::time::timeout_at(deadline, future)
+                .await
+                .context("Drova read deadline exceeded")
+        } else {
+            Ok(future.await)
+        }
+    }
+
+    async fn read_with_deadline(
+        &mut self,
+        path: &str,
+        query: &[(&str, &str)],
+        auth: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         if auth && let Some(status) = self.auth_blocked {
             return Err(Rejected(status).into());
         }
         for attempt in 0..3 {
-            let response = self.transmit(Method::GET, path, query, None, auth).await;
+            let response = Self::before_deadline(
+                deadline,
+                self.transmit(Method::GET, path, query, None, auth),
+            )
+            .await?;
             match response {
                 Ok(r) if r.status() == StatusCode::UNAUTHORIZED && auth => {
                     drop(r);
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        bail!("Drova read deadline exceeded");
+                    }
+                    // Once admitted, the bound renewal must finish its ambiguity accounting
+                    // and persist the replacement even when the read deadline expires.
                     self.renew().await?;
                     // Never re-enter the transport retry loop after renewal.
-                    let retry = self.transmit(Method::GET, path, query, None, true).await?;
+                    let retry = Self::before_deadline(
+                        deadline,
+                        self.transmit(Method::GET, path, query, None, true),
+                    )
+                    .await??;
                     if retry.status() == StatusCode::UNAUTHORIZED {
                         self.auth_blocked = Some(StatusCode::UNAUTHORIZED);
                         if let Some(binding) = &mut self.credential {
                             binding.revoke()?;
                         }
                     }
-                    return Self::decode(retry).await;
+                    return Self::before_deadline(deadline, Self::decode(retry)).await?;
                 }
                 Ok(r)
                     if (r.status().is_server_error()
                         || r.status() == StatusCode::TOO_MANY_REQUESTS)
                         && attempt < 2 => {}
                 Err(_) if attempt < 2 => {}
-                other => return Self::decode(other?).await,
+                other => return Self::before_deadline(deadline, Self::decode(other?)).await?,
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
+            Self::before_deadline(
+                deadline,
+                tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)),
+            )
+            .await?;
         }
         bail!("Drova retry limit exceeded")
     }

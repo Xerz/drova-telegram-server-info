@@ -306,6 +306,9 @@ pub(crate) fn extend(
             game.linked_objects.push(id.clone());
             link.related_games.push(game.id.clone());
         }
+        if let Some(map) = catalog.product_map.as_mut() {
+            map.insert(pid.to_owned(), game.id.clone());
+        }
         catalog.objects.push(game);
     }
     for entry in rows.iter().filter(|e| e.enabled && e.kind == "launcher") {
