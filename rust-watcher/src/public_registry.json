@@ -1,1 +1,22 @@
-[]
+[
+  {
+    "key": "wargaming-wows",
+    "kind": "game",
+    "product_id": "21d8c648-8d39-4b3f-8989-69d58fbe7e00",
+    "account": "Wargaming",
+    "channel": "ww",
+    "external_id": "WOWS.WW.PRODUCTION",
+    "title": "World of Warships (EU)",
+    "enabled": false
+  },
+  {
+    "key": "wargaming-wowp",
+    "kind": "game",
+    "product_id": "3fb25994-8485-480e-bbd3-6a1ca718e1f3",
+    "account": "Wargaming",
+    "channel": "ww",
+    "external_id": "WOWP.WW.PRODUCTION",
+    "title": "World of Warplanes (EU)",
+    "enabled": false
+  }
+]
