@@ -4,6 +4,7 @@ mod bsg;
 mod endfield;
 mod fields;
 mod hoyo;
+mod wargaming_ww;
 mod wuwa;
 
 use self::fields::{text, version_hash};
@@ -54,6 +55,12 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
             battlenet::observe(client, external).await
         }
         ("bsg", "launcher", "launcher") => bsg::observe(client).await,
+        ("public", "game", "WOWS.WW.PRODUCTION") if obj.id == "public:wargaming-wows" => {
+            wargaming_ww::Target::Warships.observe(client).await
+        }
+        ("public", "game", "WOWP.WW.PRODUCTION") if obj.id == "public:wargaming-wowp" => {
+            wargaming_ww::Target::Warplanes.observe(client).await
+        }
         _ => Err("unsupported_app"),
     }
 }
@@ -133,6 +140,37 @@ mod tests {
         let result = observe(&mut client, obj).await;
         assert!(requests.lock().unwrap().is_empty());
         result
+    }
+
+    #[tokio::test]
+    async fn wargaming_ww_rejects_wrong_channel_identity_kind_without_http() {
+        let catalog = crate::public_registry::synthetic_catalog();
+        let original = catalog
+            .objects
+            .into_iter()
+            .find(|obj| obj.id == "public:wargaming-wows")
+            .unwrap();
+        let mut invalid = Vec::new();
+        for (field, value) in [
+            ("id", "public:wargaming-wowp"),
+            ("external_id", "WOWS.PT.PRODUCTION"),
+            ("channel", "eu"),
+            ("kind", "launcher"),
+            ("platform", "linux"),
+        ] {
+            let mut obj = original.clone();
+            match field {
+                "id" => obj.id = value.into(),
+                "external_id" => obj.external_id = value.into(),
+                "channel" => obj.channel = value.into(),
+                "kind" => obj.kind = value.into(),
+                _ => obj.platform = value.into(),
+            }
+            invalid.push(obj);
+        }
+        for obj in invalid {
+            assert_eq!(probe(&obj, vec![]).await, Err("unsupported_app"));
+        }
     }
 
     #[tokio::test]

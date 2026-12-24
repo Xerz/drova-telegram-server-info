@@ -1,0 +1,30 @@
+{
+  "before": {
+    "requests": [
+      {
+        "path": "/wgus-eu.wargaming.net/api/v1/metadata/?guid=WOWP.WW.PRODUCTION&chain_id=f00&protocol_version=7.10",
+        "body": "<protocol name=\"app_metadata\" version=\"7.10\"><version>20260101000000</version><predefined_section><app_id>WOWP.WW.PRODUCTION</app_id><chain_id>sd1_hd1</chain_id><client_types default=\"sd\"><client_type id=\"sd\"><client_parts><client_part id=\"client\"/><client_part id=\"content\"/><client_part id=\"tm\"/><client_part id=\"wwlocale\"/></client_parts></client_type><client_type id=\"hd\"><client_parts><client_part id=\"client\"/><client_part id=\"content\"/><client_part id=\"tm\"/><client_part id=\"wwlocale\"/><client_part id=\"hdcontent\"/></client_parts></client_type></client_types></predefined_section><generated_section><launch_forbidden>False</launch_forbidden><stop_supporting>False</stop_supporting></generated_section></protocol>"
+      },
+      {
+        "path": "/wgus-eu.wargaming.net/api/v1/patches_chain/?game_id=WOWP.WW.PRODUCTION&protocol_version=1.11&metadata_version=20260101000000&metadata_protocol_version=7.10&client_type=sd&lang=EN&chain_id=sd1_hd1&game_installation=false&wgc_publisher_id=wargaming&client_current_version=0&content_current_version=0&tm_current_version=0&wwlocale_current_version=0",
+        "body": "<protocol name=\"patches_chain\"><meta_need_update>False</meta_need_update><delay_preload>False</delay_preload><version_name>2.0.0.0</version_name><patches_chain type=\"install\"><patch><part>client</part><version_to>2.0.0.1</version_to><torrent><hash>ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff</hash></torrent></patch><patch><part>client</part><version_from>2.0.0.1</version_from><version_to>2.0.0.10</version_to><torrent><hash>1111111111111111111111111111111111111111111111111111111111111111</hash></torrent></patch><patch><part>content</part><version_to>2.0.0.11</version_to><torrent><hash>2222222222222222222222222222222222222222222222222222222222222222</hash></torrent></patch><patch><part>tm</part><version_to>2.0.0.12</version_to><torrent><hash>3333333333333333333333333333333333333333333333333333333333333333</hash></torrent></patch><patch><part>wwlocale</part><version_to>2.0.0.13</version_to><torrent><hash>4444444444444444444444444444444444444444444444444444444444444444</hash></torrent></patch></patches_chain></protocol>"
+      }
+    ],
+    "version": "2.0.0.0",
+    "fingerprint": "5f34074b448171e0c7230c6a980551bd7b5590ae8012d7cc78edb198abd91ae3"
+  },
+  "after": {
+    "requests": [
+      {
+        "path": "/wgus-eu.wargaming.net/api/v1/metadata/?guid=WOWP.WW.PRODUCTION&chain_id=f00&protocol_version=7.10",
+        "body": "<protocol name=\"app_metadata\" version=\"7.10\"><version>20260101000001</version><predefined_section><app_id>WOWP.WW.PRODUCTION</app_id><chain_id>sd1_hd1</chain_id><client_types default=\"sd\"><client_type id=\"sd\"><client_parts><client_part id=\"client\"/><client_part id=\"content\"/><client_part id=\"tm\"/><client_part id=\"wwlocale\"/></client_parts></client_type><client_type id=\"hd\"><client_parts><client_part id=\"client\"/><client_part id=\"content\"/><client_part id=\"tm\"/><client_part id=\"wwlocale\"/><client_part id=\"hdcontent\"/></client_parts></client_type></client_types></predefined_section><generated_section><launch_forbidden>False</launch_forbidden><stop_supporting>False</stop_supporting></generated_section></protocol>"
+      },
+      {
+        "path": "/wgus-eu.wargaming.net/api/v1/patches_chain/?game_id=WOWP.WW.PRODUCTION&protocol_version=1.11&metadata_version=20260101000001&metadata_protocol_version=7.10&client_type=sd&lang=EN&chain_id=sd1_hd1&game_installation=false&wgc_publisher_id=wargaming&client_current_version=0&content_current_version=0&tm_current_version=0&wwlocale_current_version=0",
+        "body": "<protocol name=\"patches_chain\"><meta_need_update>False</meta_need_update><delay_preload>False</delay_preload><version_name>2.0.0.1</version_name><patches_chain type=\"install\"><patch><part>client</part><version_to>2.0.0.1</version_to><torrent><hash>ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff</hash></torrent></patch><patch><part>client</part><version_from>2.0.0.1</version_from><version_to>2.0.0.11</version_to><torrent><hash>1111111111111111111111111111111111111111111111111111111111111111</hash></torrent></patch><patch><part>content</part><version_to>2.0.0.12</version_to><torrent><hash>2222222222222222222222222222222222222222222222222222222222222222</hash></torrent></patch><patch><part>tm</part><version_to>2.0.0.13</version_to><torrent><hash>3333333333333333333333333333333333333333333333333333333333333333</hash></torrent></patch><patch><part>wwlocale</part><version_to>2.0.0.14</version_to><torrent><hash>4444444444444444444444444444444444444444444444444444444444444444</hash></torrent></patch></patches_chain></protocol>"
+      }
+    ],
+    "version": "2.0.0.1",
+    "fingerprint": "79f11f3288059b4cee2c9c459687c2e2d0e1018ebac32756db74a49d8bc8f795"
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "before": {
+    "requests": [
+      {
+        "path": "/wgus-eu.wargaming.net/api/v1/metadata/?guid=WOWS.WW.PRODUCTION&chain_id=f00&protocol_version=7.10",
+        "body": "<protocol name=\"app_metadata\" version=\"7.10\"><version>20260101000000</version><predefined_section><app_id>WOWS.WW.PRODUCTION</app_id><chain_id>f21</chain_id><client_types default=\"high\"><client_type id=\"high\"><client_parts><client_part id=\"client\"/><client_part id=\"hotfix\"/><client_part id=\"locale\"/><client_part id=\"sdcontent\"/></client_parts></client_type></client_types></predefined_section><generated_section><launch_forbidden>False</launch_forbidden><stop_supporting>False</stop_supporting></generated_section></protocol>"
+      },
+      {
+        "path": "/wgus-eu.wargaming.net/api/v1/patches_chain/?game_id=WOWS.WW.PRODUCTION&protocol_version=1.11&metadata_version=20260101000000&metadata_protocol_version=7.10&client_type=high&lang=EN&chain_id=f21&game_installation=false&wgc_publisher_id=wargaming&client_current_version=0&hotfix_current_version=0&locale_current_version=0&sdcontent_current_version=0",
+        "body": "<protocol name=\"patches_chain\"><meta_need_update>False</meta_need_update><delay_preload>False</delay_preload><version_name></version_name><patches_chain type=\"install\"><patch><part>client</part><version_to>1.0.0.10</version_to><torrent><hash>1111111111111111111111111111111111111111111111111111111111111111</hash></torrent></patch><patch><part>hotfix</part><version_to>1.0.0.10</version_to><torrent><hash>2222222222222222222222222222222222222222222222222222222222222222</hash></torrent></patch><patch><part>locale</part><version_to>1.0.0.10</version_to><torrent><hash>3333333333333333333333333333333333333333333333333333333333333333</hash></torrent></patch><patch><part>sdcontent</part><version_to>1.0.0.10</version_to><torrent><hash>4444444444444444444444444444444444444444444444444444444444444444</hash></torrent></patch></patches_chain></protocol>"
+      }
+    ],
+    "version": "1.0.0.10",
+    "fingerprint": "d65ebd8d74e30d1443614fa4c097b9db104030836bf9218001d9b245347a4484"
+  },
+  "after": {
+    "requests": [
+      {
+        "path": "/wgus-eu.wargaming.net/api/v1/metadata/?guid=WOWS.WW.PRODUCTION&chain_id=f00&protocol_version=7.10",
+        "body": "<protocol name=\"app_metadata\" version=\"7.10\"><version>20260101000001</version><predefined_section><app_id>WOWS.WW.PRODUCTION</app_id><chain_id>f21</chain_id><client_types default=\"high\"><client_type id=\"high\"><client_parts><client_part id=\"client\"/><client_part id=\"hotfix\"/><client_part id=\"locale\"/><client_part id=\"sdcontent\"/></client_parts></client_type></client_types></predefined_section><generated_section><launch_forbidden>False</launch_forbidden><stop_supporting>False</stop_supporting></generated_section></protocol>"
+      },
+      {
+        "path": "/wgus-eu.wargaming.net/api/v1/patches_chain/?game_id=WOWS.WW.PRODUCTION&protocol_version=1.11&metadata_version=20260101000001&metadata_protocol_version=7.10&client_type=high&lang=EN&chain_id=f21&game_installation=false&wgc_publisher_id=wargaming&client_current_version=0&hotfix_current_version=0&locale_current_version=0&sdcontent_current_version=0",
+        "body": "<protocol name=\"patches_chain\"><meta_need_update>False</meta_need_update><delay_preload>False</delay_preload><version_name></version_name><patches_chain type=\"install\"><patch><part>client</part><version_to>1.0.0.10</version_to><torrent><hash>2222222222222222222222222222222222222222222222222222222222222222</hash></torrent></patch><patch><part>hotfix</part><version_to>1.0.0.10</version_to><torrent><hash>3333333333333333333333333333333333333333333333333333333333333333</hash></torrent></patch><patch><part>locale</part><version_to>1.0.0.10</version_to><torrent><hash>4444444444444444444444444444444444444444444444444444444444444444</hash></torrent></patch><patch><part>sdcontent</part><version_to>1.0.0.10</version_to><torrent><hash>5555555555555555555555555555555555555555555555555555555555555555</hash></torrent></patch></patches_chain></protocol>"
+      }
+    ],
+    "version": "1.0.0.10",
+    "fingerprint": "0dd729cc5a14760cec12a66f84ada62e9e535a00283ff0813d89a202fd779ae1"
+  }
+}

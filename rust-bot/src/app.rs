@@ -212,13 +212,19 @@ impl App {
             if callback["from"]["id"].as_i64() != Some(chat) {
                 return Ok(());
             }
-            if let Some(cid) = callback["id"].as_str() {
-                let _ = self
-                    .telegram
-                    .call("answerCallbackQuery", &json!({"callback_query_id":cid}))
+            let data = callback["data"].as_str().unwrap_or_default();
+            if data.starts_with(navigation::REFRESH_PREFIX) {
+                return self
+                    .refresh_navigation_callback(chat, message, callback, data)
                     .await;
             }
-            let data = callback["data"].as_str().unwrap_or_default();
+            if let Some(cid) = callback["id"].as_str() {
+                let mut answer = json!({"callback_query_id":cid});
+                if data.starts_with("nv|") && self.expired_navigation(chat, edit) {
+                    answer["text"] = navigation::EXPIRED_MENU.into();
+                }
+                let _ = self.telegram.call("answerCallbackQuery", &answer).await;
+            }
             if data.starts_with("nv|") {
                 return self.navigation_callback(chat, edit, data).await;
             }

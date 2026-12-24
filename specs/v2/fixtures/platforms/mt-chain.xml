@@ -1,0 +1,18 @@
+<protocol name="patches_chain">
+  <version_name>2.0.0.2</version_name>
+  <meta_need_update>False</meta_need_update>
+  <delay_preload>False</delay_preload>
+  <parts_info>
+    <part><name>locale</name><version>0</version><status>0</status></part>
+    <part><name>client</name><version>0</version><status>0</status></part>
+    <part><name>sdcontent</name><version>0</version><status>0</status></part>
+    <part><name>hdcontent</name><version>0</version><status>0</status></part>
+  </parts_info>
+  <patches_chain type="install">
+    <patch><part>locale</part><version_to>1.0.0.1</version_to><torrent><hash>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</hash><urls><url>https://example.invalid/never-download</url></urls></torrent></patch>
+    <patch><part>client</part><version_to>2.0.0.1</version_to><torrent><hash>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</hash><urls><url>https://example.invalid/never-download</url></urls></torrent></patch>
+    <patch><part>client</part><version_to>2.0.0.2</version_to><torrent><hash>cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</hash><urls><url>https://example.invalid/never-download</url></urls></torrent></patch>
+    <patch><part>sdcontent</part><version_to>2.0.0.1</version_to><torrent><hash>dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd</hash><urls><url>https://example.invalid/never-download</url></urls></torrent></patch>
+    <patch><part>hdcontent</part><version_to>2.0.0.1</version_to><torrent><hash>eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee</hash><urls><url>https://example.invalid/never-download</url></urls></torrent></patch>
+  </patches_chain>
+</protocol>
