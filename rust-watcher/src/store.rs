@@ -123,6 +123,7 @@ pub struct Feed {
     pub providers: BTreeMap<String, Status>,
     pub catalog_updated_at: Option<String>,
     pub checked_at: Option<String>,
+    pub drova_product_map: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -159,7 +160,11 @@ fn from_ts(time: f64) -> Result<String> {
 
 mod readiness;
 
-pub struct Store(Connection, Option<readiness::Progress>);
+pub struct Store(
+    Connection,
+    Option<readiness::Progress>,
+    Option<BTreeMap<String, String>>,
+);
 
 impl Store {
     pub fn open(path: &Path, enabled: &BTreeSet<String>) -> Result<Self> {
@@ -240,7 +245,7 @@ impl Store {
         tx.prepare("SELECT seq,payload FROM update_journal")?;
         tx.prepare("SELECT id,payload FROM provider_status")?;
         tx.commit()?;
-        Ok(Self(conn, None))
+        Ok(Self(conn, None, None))
     }
 
     fn snapshot_uri(path: &Path) -> Result<url::Url> {
@@ -285,14 +290,18 @@ impl Store {
         let (stream, _, _) = meta(&conn)?;
         ensure!(Uuid::parse_str(&stream).is_ok(), "invalid watcher stream");
         validate_active(&conn, None)?;
-        let store = Self(conn, None);
+        let store = Self(conn, None, None);
         store.games()?;
         store.events(None, 1)?;
         Ok(())
     }
 
     pub fn replace_catalog(&mut self, catalog: Catalog, now: DateTime<Utc>) -> Result<()> {
-        let Catalog { objects, unmapped } = catalog;
+        let Catalog {
+            objects,
+            unmapped,
+            product_map,
+        } = catalog;
         let tx = self.0.transaction()?;
         let active: HashSet<_> = objects.iter().map(|o| o.id.as_str()).collect();
         let mut query = tx.prepare("SELECT id FROM update_objects WHERE active=1")?;
@@ -327,6 +336,9 @@ impl Store {
             save_status(&tx, &provider, &status)?;
         }
         tx.commit()?;
+        // Mapping and object snapshot become visible together under the same Store lock.
+        // Never persist the map or trust a stale map after restart/catalog failure.
+        self.2 = product_map;
         if let Some(progress) = &mut self.1 {
             progress.catalog_failed = false;
             for id in removed {
@@ -487,6 +499,7 @@ impl Store {
             providers,
             catalog_updated_at: catalog.map(from_ts).transpose()?,
             checked_at: checked.map(from_ts).transpose()?,
+            drova_product_map: self.2.clone(),
         })
     }
 

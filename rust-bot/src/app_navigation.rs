@@ -230,9 +230,22 @@ fn consumes_action(data: &str) -> bool {
             | "um"
             | "ua"
             | "ur"
+            | "ub"
             | "ry"
             | "rn"
     )
+}
+
+// The renderer's refresh callback identifies the actual page after clamping or
+// a bulk action. Do not retain the old page just because the action started there.
+fn game_panel_page(view: &View) -> Option<usize> {
+    view.rows.iter().flatten().find_map(|(label, data)| {
+        if label == "Обновить" {
+            data.strip_prefix("up|p=")?.parse().ok()
+        } else {
+            None
+        }
+    })
 }
 
 // Only successful settings panels have the corresponding explicit controls.
@@ -564,11 +577,7 @@ impl App {
             };
             let mut screens = frame.screens;
             if let Some(Screen::GameUpdates { page, rendered, .. }) = screens.last_mut() {
-                *page = data
-                    .split('|')
-                    .find_map(|part| part.strip_prefix("p="))
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(*page);
+                *page = game_panel_page(&view).unwrap_or(*page);
                 *rendered = Some((view.text, view.rows));
                 return self
                     .render_navigation(chat, Some(msg), frame.owner, screens, None)
@@ -861,6 +870,7 @@ impl App {
                 self.game_notice_command(chat, "game_updates", "", search, *page)
                     .await?
             };
+            *page = game_panel_page(&view).unwrap_or(*page);
             let layout = Self::legacy_layout(&view.rows, &profile.station);
             return Ok((view, layout));
         }
@@ -1127,6 +1137,7 @@ impl App {
                                     | "um"
                                     | "ua"
                                     | "ur"
+                                    | "ub"
                                     | "ry"
                                     | "rn"
                             );
