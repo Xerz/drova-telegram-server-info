@@ -79,6 +79,7 @@ pub struct App {
     username: String,
     pub(crate) bot_id: Option<i64>,
     pub(crate) watcher: Option<Watcher>,
+    pub(crate) game_snapshot_budget: Duration,
     pending: HashMap<u64, Pending>,
     channel_drafts: HashMap<i64, ChannelDraft>,
     counter: u64,
@@ -165,6 +166,7 @@ impl App {
             username,
             bot_id,
             watcher,
+            game_snapshot_budget: Duration::from_secs(30),
             pending: HashMap::new(),
             channel_drafts: HashMap::new(),
             counter: chrono::Utc::now().timestamp_micros() as u64,
@@ -363,6 +365,7 @@ impl App {
                 }
             }
             "un" | "up" => ("game_updates", ""),
+            "ub" => ("game_bulk", ""),
             "um" => match (values.get("c"), values.get("m")) {
                 (Some(&mode), None) | (None, Some(&mode))
                     if matches!(mode, "off" | "all" | "all_supported" | "selected") =>
@@ -446,7 +449,7 @@ impl App {
         if let Some(search) = game_search
             && matches!(
                 cmd,
-                "game_updates" | "game_mode" | "game_add" | "game_remove"
+                "game_updates" | "game_mode" | "game_add" | "game_remove" | "game_bulk"
             )
         {
             return Ok(self
@@ -657,6 +660,7 @@ impl App {
                 | "game_mode"
                 | "game_add"
                 | "game_remove"
+                | "game_bulk"
         ) {
             return Ok(self.notice_command(chat, cmd, args, page).await?.into());
         }

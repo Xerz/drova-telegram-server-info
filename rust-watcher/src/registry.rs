@@ -33,6 +33,7 @@ static PLATFORMS: LazyLock<BTreeMap<String, Platform>> = LazyLock::new(|| {
 pub struct Catalog {
     pub objects: Vec<Object>,
     pub unmapped: BTreeMap<String, u64>,
+    pub product_map: Option<BTreeMap<String, String>>,
 }
 
 pub fn parse_providers(raw: &str) -> Result<BTreeSet<String>> {
@@ -156,6 +157,18 @@ fn steam_id(product: &Product) -> Option<u32> {
 pub fn catalog(products: Vec<Product>, enabled: &BTreeSet<String>) -> Catalog {
     let mut objects = Vec::new();
     let mut unmapped = BTreeMap::new();
+    // This optional read-only mapping is only used for merchant bulk selection.
+    // Duplicate/invalid product identities make it unavailable, without changing
+    // normal watcher coverage, baselines, or journal behavior.
+    let mut identities = HashSet::new();
+    let mut product_map = products
+        .iter()
+        .all(|p| {
+            uuid::Uuid::parse_str(&p.product_id).is_ok_and(|id| id.to_string() == p.product_id)
+                && identities.insert(p.product_id.as_str())
+        })
+        .then(BTreeMap::new);
+
     if enabled.contains("steam") {
         let mut steam: Vec<_> = products
             .iter()
@@ -171,12 +184,18 @@ pub fn catalog(products: Vec<Product>, enabled: &BTreeSet<String>) -> Catalog {
         let mut errors = 0;
         for product in steam {
             match steam_id(product) {
-                Some(id) if seen.insert(id) => objects.push(Object::from_steam(
-                    id,
-                    product.title.chars().take(1000).collect(),
-                )),
+                Some(id) => {
+                    if let Some(map) = product_map.as_mut() {
+                        map.insert(product.product_id.clone(), format!("steam:{id}"));
+                    }
+                    if seen.insert(id) {
+                        objects.push(Object::from_steam(
+                            id,
+                            product.title.chars().take(1000).collect(),
+                        ));
+                    }
+                }
                 None => errors += 1,
-                _ => {}
             }
         }
         unmapped.insert("steam".into(), errors);
@@ -199,6 +218,11 @@ pub fn catalog(products: Vec<Product>, enabled: &BTreeSet<String>) -> Catalog {
                     .iter()
                     .filter(|p| matches_account(p) && hi3_global(p));
                 let first = eligible.next();
+                if let Some(map) = product_map.as_mut() {
+                    for p in first.into_iter().chain(eligible.clone()) {
+                        map.insert(p.product_id.clone(), format!("{name}:{}", entry.key));
+                    }
+                }
                 matched.extend(eligible.map(|p| p.product_id.as_str()));
                 first
             } else {
@@ -206,7 +230,11 @@ pub fn catalog(products: Vec<Product>, enabled: &BTreeSet<String>) -> Catalog {
             };
             if let Some(product) = product {
                 matched.insert(product.product_id.as_str());
-                games.push(entry.object(name, platform, &product.title, ""));
+                let game = entry.object(name, platform, &product.title, "");
+                if let Some(map) = product_map.as_mut() {
+                    map.insert(product.product_id.clone(), game.id.clone());
+                }
+                games.push(game);
             }
         }
         let count = products
@@ -227,7 +255,11 @@ pub fn catalog(products: Vec<Product>, enabled: &BTreeSet<String>) -> Catalog {
         }
         objects.extend(games);
     }
-    let mut catalog = Catalog { objects, unmapped };
+    let mut catalog = Catalog {
+        objects,
+        unmapped,
+        product_map,
+    };
     if enabled.contains("public") {
         public_registry::extend(&mut catalog, &products, enabled, public_registry::entries());
     }
@@ -249,4 +281,46 @@ pub fn test_products() -> Vec<Product> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod product_map_tests {
+    use super::*;
+
+    #[test]
+    fn exact_product_map_includes_duplicate_steam_app_and_registered_games_only() {
+        let product = |id: &str, account: &str, url: Option<&str>| Product {
+            product_id: id.into(),
+            title: "Synthetic title".into(),
+            required_account: Some(account.into()),
+            in_shop_url: url.map(str::to_owned),
+        };
+        let one = "00000000-0000-4000-8000-000000000001";
+        let two = "00000000-0000-4000-8000-000000000002";
+        let unknown = "00000000-0000-4000-8000-000000000003";
+        let genshin = "b05acb00-93ab-4b6d-ab6c-792f72e43665";
+        let enabled = ["steam".into(), "hoyo".into()].into_iter().collect();
+        let products = vec![
+            product(one, "Steam", Some("https://store.steampowered.com/app/123")),
+            product(two, "Steam", Some("https://store.steampowered.com/app/123")),
+            product(unknown, "Steam", Some("https://example.test/app/123")),
+            product(genshin, "hoYoverse", None),
+        ];
+        let mapped = catalog(products.clone(), &enabled).product_map.unwrap();
+        assert_eq!(mapped.get(one).map(String::as_str), Some("steam:123"));
+        assert_eq!(mapped.get(two).map(String::as_str), Some("steam:123"));
+        assert!(
+            mapped
+                .get(genshin)
+                .is_some_and(|id| id.starts_with("hoyo:"))
+        );
+        assert!(!mapped.contains_key(unknown));
+        let mut duplicate = products;
+        duplicate.push(product(
+            one,
+            "Steam",
+            Some("https://store.steampowered.com/app/456"),
+        ));
+        assert!(catalog(duplicate, &enabled).product_map.is_none());
+    }
 }

@@ -204,7 +204,14 @@ async fn broken_catalog_preserves_active_platforms_and_baselines() -> Result<()>
         Utc::now(),
     )?;
     store.observe("epic:fortnite", "old", "1.0", Utc::now())?;
-    let expected = json!(store.games()?);
+    let mut expected = json!(store.games()?);
+    assert_eq!(
+        expected["drova_product_map"]["d5f88d94-87d5-11e7-bb31-000000003778"],
+        "epic:fortnite"
+    );
+    // Failed refresh preserves the catalog/observations but no longer
+    // represents a complete current UUID mapping for merchant selection.
+    expected["drova_product_map"] = Value::Null;
     let api = Api {
         store: Arc::new(Mutex::new(store)),
         bearer: "Bearer token".into(),
@@ -222,6 +229,40 @@ async fn broken_catalog_preserves_active_platforms_and_baselines() -> Result<()>
         assert_eq!(json!(api.store.lock().unwrap().games()?), expected);
     }
     drop(api);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn product_mapping_is_process_local_and_restored_only_by_complete_catalog() -> Result<()> {
+    let path = env::temp_dir().join(format!("mapping-{}.db", Uuid::new_v4()));
+    let enabled = registry::parse_providers("steam")?;
+    let pid = "00000000-0000-4000-8000-000000000001";
+    let catalog = || {
+        registry::catalog(
+            vec![product(
+                pid,
+                "Steam",
+                "https://store.steampowered.com/app/123",
+            )],
+            &enabled,
+        )
+    };
+    {
+        let mut store = Store::open(&path, &enabled)?;
+        store.replace_catalog(catalog(), Utc::now())?;
+        assert_eq!(store.games()?.drova_product_map.unwrap()[pid], "steam:123");
+        store.catalog_failed();
+        assert!(store.games()?.drova_product_map.is_none());
+        assert_eq!(store.games()?.games[0].id, "steam:123");
+        store.replace_catalog(catalog(), Utc::now())?;
+        assert!(store.games()?.drova_product_map.is_some());
+    }
+    {
+        let store = Store::open(&path, &enabled)?;
+        assert!(store.games()?.drova_product_map.is_none());
+        assert_eq!(store.games()?.games[0].id, "steam:123");
+    }
     std::fs::remove_file(path)?;
     Ok(())
 }
