@@ -3,32 +3,16 @@ mod battlenet;
 mod bsg;
 mod endfield;
 mod fields;
+mod hoyo;
 mod wuwa;
 
 use self::fields::{text, version_hash};
 use crate::metadata::{Metadata, Observation, Result};
 use crate::store::Object;
 
-const INVALID: &str = "invalid_metadata";
-
 async fn hoyo(client: &mut Metadata, game: &str) -> Result<Observation> {
-    let data = client
-        .json(
-            "https://sg-hyp-api.hoyoverse.com/hyp/hyp-connect/api/getGameBranches",
-            &[("launcher_id", "VYTpXlbWo8")],
-        )
-        .await?;
-    if data["retcode"] != 0 {
-        return Err("upstream_error");
-    }
-    let branches = data["data"]["game_branches"].as_array().ok_or(INVALID)?;
-    let mut candidate = None;
-    for entry in branches {
-        if text(&entry["game"]["id"])? == game && candidate.replace(&entry["main"]).is_some() {
-            return Err("branch_missing");
-        }
-    }
-    let branch = candidate.ok_or("branch_missing")?;
+    let data = hoyo::branches(client).await?;
+    let branch = &hoyo::unique_entry(&data, game)?["main"];
     let build = client
         .json(
             "https://sg-public-api.hoyoverse.com/downloader/sophon_chunk/api/getBuild",
