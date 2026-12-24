@@ -65,3 +65,117 @@ settings are disabled. Each sample has at most 20 seconds; each HTTP response ha
 displayed version and fingerprint, or a fixed error category. The command exits
 nonzero on an error or disagreement between same-target samples. It does not infer a
 release from agreement. Network traffic is never part of the offline fixture test.
+
+## Мир танков RU: отдельная диагностика 7.10 (2026-12-24 UTC)
+
+Refs #25. This is a separate target, not a change to the three objects above.
+
+The two anonymous public catalogue reads (03:54:08–10 and 03:54:11–15)
+returned HTTP 200 and the same exact Drova UUID
+`d5f88d94-87d5-11e7-bb31-000000002432`, account `Lesta`,
+title World of Tanks, specific publisher shop path
+`https://lesta.ru/ru/games/mt`. Neither response had an explicit launcher
+code field. Wargaming EU World of Warships
+`21d8c648-8d39-4b3f-8989-69d58fbe7e00` and World of Warplanes
+`3fb25994-8485-480e-bbd3-6a1ca718e1f3` remain separate, not admitted;
+both have generic Wargaming shop host, no explicit code. In particular,
+do not confuse the EU World of Warships UUID with the registered Lesta
+MK UUID ending `e7dff`.
+
+The [publisher's install guide](https://lesta.ru/support/ru/products/mt/article/15283/)
+distinguishes SD and HD clients and the installed version on the Мир танков
+tab. The [old installation landing path](https://lstus-ru.lesta.ru/ru/lesta/WOT.RU.PRODUCTION/)
+does not identify the current update GUID. The [public tooling](https://github.com/OpenKorabli/lgc-download/blob/master/src/lgc_download/api.py)
+and [branch identity table](https://github.com/unicum-gg/wot.src) suggest the
+following identity (not a launcher build). A fixed publisher showroom request
+verified it directly:
+
+```text
+GET https://lstuscs-ru.lesta.ru/api/v21/content/showroom/
+  lang=RU&gameid=LGC.RU.PRODUCTION&format=json&gc_publisher_id=lesta&country_code=RU
+```
+
+At 03:54:08–10 and 03:54:11–15 both HTTP 200: one `MT.RU.PRODUCTION`
+retail instance and one `MT.PT.PRODUCTION` public test for the same title;
+both advertised the exact HTTPS update origin `https://lstus-ru.lesta.ru`.
+The URL is compared with the fixed allowlisted origin, not followed from
+the response. The query's `LGC.RU.PRODUCTION` is the showroom context,
+not a verified LGC self-update version. Separate evidence is needed for LGC.
+
+On the fixed update host, the existing `/api/v1/metadata/` request with
+`chain_id=unknown&protocol_version=7.5&guid=MT.RU.PRODUCTION`
+returned HTTP 404 twice (03:54:29–34 and 03:54:35–37).
+The independently documented 7.10 request
+`chain_id=f00&protocol_version=7.10&guid=MT.RU.PRODUCTION`
+returned HTTP 200 twice (03:54:47–49 and 03:54:50–53):
+exact app ID, `metadata_version=20261202054017`, chain `sd3_hd3`,
+default `hd` with locale/client/sdcontent/hdcontent, alternative `sd`
+without hdcontent. Both launch_forbidden and stop_supporting were false.
+This protocol variant is isolated to the diagnostic. No old object was
+switched from 7.5.
+
+The separate `/api/v1/patches_chain/` metadata-only query used
+`game_id=MT.RU.PRODUCTION`, protocol 1.11, metadata protocol 7.10,
+`client_type=hd`, `lang=RU`, the verified metadata version and chain ID,
+`game_installation=false`, `gc_publisher=lesta`, and the four zero
+part starting versions. The existing terminal-chain rule rejected both
+initial samples (03:55:22–25 and 03:55:26–29). Bounded shape diagnosis
+confirmed why: the install section contains multiple patches for the same
+part, all without a `version_from` element, so they cannot be traversed
+as unique edges from zero. Do not select the maximum version or infer
+dependencies from their order.
+
+| Part | Displayed `version_to` values (both samples) |
+| --- | --- |
+| locale | 1.37.0.4000 |
+| client | 1.47.0.8750, .8808, .8819, .8829, .8868, .8889, .8919 |
+| sdcontent | 1.47.0.8750, .8808, .8868 |
+| hdcontent | 1.47.0.8750, .8808, .8868 |
+
+Two shape reads (03:55:45–49 and 03:55:50–53) returned HTTP 200,
+one install section, no preload section, `meta_need_update=False`,
+`version_name=1.47.0.8919`, 14 patch entries, all valid 64-hex torrent
+hashes. The structural repeats 03:56:34–35 and 03:56:36–38 confirmed
+that no entry has `version_from`. Finally two diagnostic reads
+03:56:56–59 and 03:57:00–02 both HTTP 200 showed the four `parts_info`
+versions all zero (requested versions, not terminal versions) and a
+matching SHA-256 of compact JSON of sorted (part, version_to, lowercased
+torrent hash) tuples:
+`458029959b3cd03a21a7e6759c02ac0b33878e2e7f83c1ea877fec4d81d46718`.
+
+This is a **diagnostic package-set checksum, not a watcher fingerprint**.
+It does not prove which packages form a complete stable installed build
+or that all belong to a single ordered chain. The official
+[release notes](https://tanki.su/ru/content/archive_release_notes/1_47_release/)
+and [public-test notice](https://tanki.su/ru/news/updates/obshchie-testy-obnovleniya-1-47/)
+both name the 1.47 family, so that name alone cannot identify the release
+channel or the exact build. Need independent confirmation of the correct
+install-chain semantics and before/after release before admission.
+Coverage remains 18/213 non-Steam matched, 195 uncovered; nothing added
+to registry. No raw payload, manifest URL, patch, torrent, or installer
+was retained or downloaded. All live evidence above is from bounded
+Python HTTPS projections, not execution of the Rust probe.
+
+### Reproduce the isolated research probe
+
+```sh
+cargo test --locked --manifest-path rust-watcher/Cargo.toml --example probe_lesta_tanks
+# Only with explicit permission for anonymous metadata reads:
+cargo run --locked --manifest-path rust-watcher/Cargo.toml --example probe_lesta_tanks -- --live
+```
+
+The example imports the shared bounded transport and XML field helpers, but
+not a production observer. No network without the flag. Fresh independent
+HTTPS clients in a paired 20-second budget, no redirects/authentication,
+2 MiB limit, fixed origins. Exact showroom retail and host, metadata
+identity, default type, declared parts and request-zero parts must agree.
+Reject malformed, preload-only, inconsistent or missing entries, wrong
+app/host, unknown parts, conflicting duplicate part/version, and unexpected
+chain shape. The sorted set diagnostic ignores a separate preload and
+entry order. Output reports `held_diagnostic_only` and `admission=false`
+even for matching results; the checksum is not an `Observation` and no
+working DB/store or notification calls are possible. Exit 0 means matching
+diagnostic reads only. The six synthetic loopback tests exercise the
+actual request sequence, fixed hosts, fail-closed paths and separate
+diagnostic checksum. Live Rust execution was intentionally omitted for
+this round after the bounded external comparisons.
