@@ -20,6 +20,55 @@ placed the expected end of maintenance at Dec 23 03:00 UTC. That announcement
 does not establish which resource identity either origin serves after maintenance.
 No game-build tracking or coverage upgrade is justified by this observation.
 
+## Observation after the 1.6 publication
+
+The publisher's [Global maintenance-completion statement](https://x.com/NTE_GL/status/2135536608674025978)
+was posted on 2026-12-23 at 00:42 UTC (the time of the statement, not an
+independently measured availability instant). The statement was corroborated
+through a [public repost index](https://www.gamermir.com/neverness-to-everness/posts);
+the native X page was not readable in the research view.
+The [official update instructions](https://nte.perfectworld.com/en/article/news/gamenews/20261221/265734.html)
+distinguish the standalone PC launcher from Steam and Epic, and the
+[publisher's PC preload notice](https://nte.perfectworld.com/en/article/news/gamebroad/20261221/265724.html)
+describes the launcher Resource Tiers introduced in 1.6. Publication is a
+time anchor, not evidence of a particular native Windows build or fingerprint.
+
+After this confirmation, four independent bounded anonymous HTTPS metadata
+reads on 2026-12-23 (combined observation interval 13:55:45–13:55:49 UTC)
+all returned HTTP 200:
+
+| Fixed origin, same `/clientRes/publish_PC/Version/Windows/config.xml` path | Attempts | Resource identity (both attempts) |
+| --- | --- | --- |
+| Primary `ntecdn2.perfectworld.com` | 1, 2 | `1.3.10:f8b872506015a4725391e4c8486a5325` |
+| Mirror `ntecdn1.perfectworld.com` | 1, 2 | `1.3.10:f8b872506015a4725391e4c8486a5325` |
+
+Every response matched `baseTag` and decoded `ResConfig.appId=3000001`.
+The measurement used a Python comparison reader implementing the pinned Rust
+parser's identity checks, not a live execution of the Rust probe. The reads
+used the fixed origins, a 20-second outer bound and 2 MiB limit, with no auth,
+redirects, response-driven URLs, resource list or package downloads. No raw
+response was retained.
+
+Both pairs agree internally and across origins; the watched resource identity
+is unchanged from the Dec 21 preload baseline. There is no observed resource
+transition, mirror disagreement or rollback in these samples. This does **not**
+indicate that 1.6 failed to ship, that other resource tiers were unchanged, or that
+the standalone Windows client build was identified. The coverage remains
+`resources_only`; no change to fallback behavior or registry is justified.
+If a future paired read disagrees across origins, distinguish that disagreement
+from a confirmed client transition or rollback rather than inferring a release
+from origin switching.
+
+Separate distribution evidence (recorded 2026-12-23): the Steam Windows public
+build for app `4508340` changed `27390181` → `27607889` on Dec 22 at 22:19
+UTC ([SteamPlayerBase](https://steamplayerbase.com/4508340)), during the
+maintenance window. The [App Store listing](https://apps.apple.com/ca/app/nte-neverness-to-everness/id6754593077?platform=mac)
+for version 1.6.1 announced live game version 1.6. Neither is the native
+Drova object (`3000001`); neither establishes a standalone Windows fingerprint.
+No new release transition or client coverage is admitted. Further work needs a
+documented, exact public stable Windows client/tier source, not a repeat of
+these known resource samples solely for the 1.6 release.
+
 ## Reproduce
 
 From the repository root, offline regression:
