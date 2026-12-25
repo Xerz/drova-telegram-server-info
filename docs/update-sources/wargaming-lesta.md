@@ -179,3 +179,65 @@ diagnostic reads only. The six synthetic loopback tests exercise the
 actual request sequence, fixed hosts, fail-closed paths and separate
 diagnostic checksum. Live Rust execution was intentionally omitted for
 this round after the bounded external comparisons.
+
+## Lesta Game Center RU: launcher self-update (2026-12-25 UTC)
+
+Refs #25. This is a separate launcher research target, not an update to
+the Мир танков/MK game parsers or WGC EU. Status: **held: self-update source
+unidentified**. No new coverage (last paired catalogue census: 18/213
+non-Steam matches, 195 uncovered).
+
+The [official launcher page](https://lesta.ru/lgc) and
+[installation guide](https://lesta.ru/support/ru/products/lgc/article/23738/)
+identify Lesta Game Center as the app for Мир танков, Мир кораблей and
+Tanks Blitz; the download is an installer, not a self-update marker.
+The [account-transfer FAQ](https://tanki.su/ru/content/docs/account-transfer-faq/)
+distinguishes RU Lesta Game Center from Wargaming Game Center used in EU.
+The two distributions cannot be assumed to share build IDs, channels or
+self-update hosts. The registry has Lesta MK game
+`21d8c648-8d39-4b3f-8989-69d58fbe7dff` and no LGC launcher; the separate
+unadmitted MT game UUID above is not a launcher identity either.
+
+The [LGC tooling](https://github.com/OpenKorabli/lgc-download/blob/master/src/lgc_download/api.py)
+and [GC backend description](https://github.com/OpenKorabli/gc-download/blob/main/src/types.rs)
+use `LGC.RU.PRODUCTION` as a showroom request context. Their game metadata
+workflow selects game identities and update services from showroom
+instances ([API implementation](https://github.com/OpenKorabli/gc-download/blob/main/src/api.rs)).
+The retained paired showroom samples above had no LGC launcher instance.
+This does not identify a fixed self-update origin, Windows component,
+protocol, client type or stable launcher build. Do not query guessed
+self-update paths on the MT/MK game host or substitute the WGC EU endpoint.
+
+Two concrete negative controls for future tests:
+
+- The [official MK fix archive](https://lesta.ru/support/ru/products/mk/article/33375/)
+  under update **25.9** (not the current page title 26.12) records a fix for
+  incorrect game-client selection by LGC after preload. The publisher's
+  [network guide](https://lesta.ru/support/ru/products/lgc/article/15745/)
+  distinguishes preliminary and released game updates. Neither is evidence
+  of a particular launcher self-update. Game retail/preload/test movement
+  alone must not trigger an LGC event.
+- The [unofficial localization releases](https://github.com/LocalizedKorabli/LestaGameCenterL10n/releases)
+  historical snapshot lists tags `LGC-25.01.00.0729-2503201811`,
+  `LGC-25.01.00.0729-2505112319` and `LGC-25.01.00.0729-2505120839`:
+  separate localization revisions with the same reported LGC version,
+  including language additions. Pack revisions are not native launcher
+  fingerprints or publisher release times; this is not a current
+  launcher build observation.
+
+No qualifying fixed anonymous source was found in the documentation and
+public code. No new endpoint request, redirect, payload capture or binary,
+installer, archive or manifest download was attempted. This is a source
+identification gap, not evidence of access denial or authentication being
+required for every possible source.
+
+Resume only on documented fixed metadata host/path and exact stable
+Windows launcher identity, or sanitized evidence from an authorized
+isolated official Windows client cold start or update check: public
+request method, host/path and non-sensitive identity fields, displayed
+launcher version and channel. No credentials, device IDs, signed URLs
+or private logs. Then obtain two independent bounded anonymous metadata
+reads and confirm the same Rust parser/fingerprint contract before
+registration. If an admitted launcher marker changes, emit one launcher
+event rather than marking every related game as directly observed.
+No registry/runtime changes, no activation; issue #25 remains open.
