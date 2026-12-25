@@ -99,8 +99,51 @@ cargo run --locked --manifest-path rust-watcher/Cargo.toml --example probe_warga
 
 The probe exits before networking without that flag. It calls the same target
 decoder, reads each object twice with a fresh cache, uses HTTPS only, no redirect,
-no proxy, no credentials, a bounded 20-second observation and decoded/wire 2 MiB
+a direct connection by default, no credentials, a bounded 20-second observation and decoded/wire 2 MiB
 limits. It prints only fixed identity, UTC time, version and fingerprint or
 sanitized error code. It does not open a DB. The two disabled entries require
 a separate enable-only PR after this exact first-stage release is installed;
 no coverage increase at this stage.
+
+## Probe-only transport receipt
+
+The initial direct probe does not establish worker transport compatibility:
+the worker supplies the user agent DrovaUpdateWatcher/2 and allows an explicitly
+configured proxy, while the initial probe supplied neither. The shared
+metadata client intentionally flattens send failure, non-200 HTTP status and
+body-read failure to upstream_unavailable. Do not infer the cause or change
+the daemon. Verify a separate opt-in diagnostic with loopback cases: refused
+request, HTTP 503, HTTP 200 truncated relative to Content-Length, HTTP 200
+complete wire body, redirect and oversized response. A complete wire body
+is not an XML parser success or a native observation. The production decoder
+and its error behavior remain unchanged.
+
+The probe now uses the worker user agent and 20-second client timeout. The
+default remains direct; with explicit `--configured-proxy`, only a configured
+anonymous HTTP(S) proxy from the isolated environment is accepted (HTTPS_PROXY
+then HTTP_PROXY, same priority as worker, no credentials or URL path/query).
+The mode is printed, never the proxy value or a raw error. Do not copy
+production configuration. Diagnostic mode makes one request per fixed identity
+to the metadata endpoint only and retains a receipt, not a document or
+Observation; complete_wire_body does not prove that the decoder accepts the
+data. It does not request the second chain endpoint or contact package URLs.
+
+```sh
+cargo test --locked --manifest-path rust-watcher/Cargo.toml --example probe_wargaming_ww transport_tests
+# Only with explicit permission for anonymous metadata from approved egress:
+cargo run --locked --manifest-path rust-watcher/Cargo.toml --example probe_wargaming_ww -- --live --configured-proxy --diagnose
+# When the diagnostic is successful, run the ordinary two-sample decoder probe:
+cargo run --locked --manifest-path rust-watcher/Cargo.toml --example probe_wargaming_ww -- --live --configured-proxy
+```
+
+On 2026-12-25, after the loopback tests passed, configured anonymous cloud
+egress with the worker user agent gave **request_failed** for WOWS
+03:51:25 UTC and WOWP 03:51:29 UTC; both finished by 03:51:32 UTC.
+The client did not obtain a complete HTTP response; this does not distinguish
+connect, TLS, timeout or proxy negotiation, nor establish publisher denial or a
+decoder failure. No repeat full observations were attempted. The previous
+Python terminal fingerprints and disabled registration remain unchanged.
+A real successful Rust metadata + chain reading, twice per target, is still
+needed in a compatible approved environment; do not enable either target
+from these receipts. The first-stage registration #51 is installed; any
+future activation remains a separate enable-only PR.
