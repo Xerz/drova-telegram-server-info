@@ -27,7 +27,7 @@
     "channel": "eu",
     "external_id": "wowf",
     "title": "World of Warcraft: Forever",
-    "enabled": false,
+    "enabled": true,
     "launchers": [
       "battlenet:launcher-eu"
     ]
