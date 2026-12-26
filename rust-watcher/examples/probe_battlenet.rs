@@ -1,4 +1,4 @@
-//! Two independent reads of one admitted Battle.net EU metadata target.
+//! Two independent reads of an exact Battle.net EU metadata target.
 #[path = "../src/adapters/battlenet.rs"]
 mod battlenet;
 #[allow(dead_code)]
@@ -38,7 +38,11 @@ async fn sample(target: &str) -> (String, Result<Observation>) {
             String::new(),
             String::new(),
         );
-        let observation = battlenet::observe(&mut client, target).await?;
+        let observation = if target == "wowf" {
+            battlenet::observe_forever(&mut client).await?
+        } else {
+            battlenet::observe(&mut client, target).await?
+        };
         if !numeric_version(&observation.version) {
             return Err("unexpected_version_shape");
         }
@@ -67,11 +71,13 @@ fn project(t: &str, result: &Result<Observation>) -> Value {
 async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let name = match args.as_slice() {
-        [flag, kind] if flag == "--live" => kind.to_str().filter(|s| battlenet::supported(s)),
+        [flag, kind] if flag == "--live" => kind
+            .to_str()
+            .filter(|s| *s == "wowf" || battlenet::supported(s)),
         _ => None,
     };
     let Some(name) = name else {
-        eprintln!("usage: probe_battlenet --live wow|d3|osi|fenris|s2|pro|hsb|bna");
+        eprintln!("usage: probe_battlenet --live wow|d3|osi|fenris|s2|pro|hsb|bna|wowf");
         return ExitCode::from(2);
     };
     let target = name;

@@ -55,6 +55,9 @@ pub async fn observe(client: &mut Metadata, obj: &Object) -> Result<Observation>
             battlenet::observe(client, external).await
         }
         ("bsg", "launcher", "launcher") => bsg::observe(client).await,
+        ("public", "game", "wowf") if obj.id == "public:battlenet-wow-forever" => {
+            battlenet::observe_forever(client).await
+        }
         ("public", "game", "WOWS.WW.PRODUCTION") if obj.id == "public:wargaming-wows" => {
             wargaming_ww::Target::Warships.observe(client).await
         }
@@ -170,6 +173,62 @@ mod tests {
         }
         for obj in invalid {
             assert_eq!(probe(&obj, vec![]).await, Err("unsupported_app"));
+        }
+    }
+
+    #[tokio::test]
+    async fn wow_forever_rejects_wrong_channel_identity_kind_without_http() {
+        let catalog = crate::public_registry::synthetic_catalog();
+        let original = catalog
+            .objects
+            .into_iter()
+            .find(|obj| obj.id == "public:battlenet-wow-forever")
+            .unwrap();
+        for (field, value) in [
+            ("id", "public:wargaming-wows"),
+            ("external_id", "wow"),
+            ("external_id", "wow_classic_beta"),
+            ("external_id", "wow_cn_beta"),
+            ("channel", "us"),
+            ("kind", "launcher"),
+            ("platform", "mac"),
+        ] {
+            let mut obj = original.clone();
+            match field {
+                "id" => obj.id = value.into(),
+                "external_id" => obj.external_id = value.into(),
+                "channel" => obj.channel = value.into(),
+                "kind" => obj.kind = value.into(),
+                _ => obj.platform = value.into(),
+            }
+            assert_eq!(probe(&obj, vec![]).await, Err("unsupported_app"));
+        }
+    }
+
+    #[tokio::test]
+    async fn wow_forever_rejects_ambiguous_eu_and_non_version_metadata() {
+        let original = crate::public_registry::synthetic_catalog()
+            .objects
+            .into_iter()
+            .find(|obj| obj.id == "public:battlenet-wow-forever")
+            .unwrap();
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../specs/v2/fixtures/platforms/public-battlenet-wow-forever.json"
+        ))
+        .unwrap();
+        let sample = fixtures["before"]["requests"][0]["body"].as_str().unwrap();
+        let path = "/us.patch.battle.net/wowf/versions";
+        for malformed in [
+            sample.replace("eu|", "kr|"),
+            format!("{sample}{}\n", sample.lines().last().unwrap()),
+            sample.replace("1.2.3.42", "ptr-candidate"),
+            sample.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa"),
+        ] {
+            assert!(
+                probe(&original, vec![(path, malformed.into_bytes())])
+                    .await
+                    .is_err()
+            );
         }
     }
 
