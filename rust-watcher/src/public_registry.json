@@ -18,5 +18,18 @@
     "external_id": "WOWP.WW.PRODUCTION",
     "title": "World of Warplanes (EU)",
     "enabled": false
+  },
+  {
+    "key": "battlenet-wow-forever",
+    "kind": "game",
+    "product_id": "b64125c3-5ed8-47dd-ade5-7a3d48d7a415",
+    "account": "Battle.net",
+    "channel": "eu",
+    "external_id": "wowf",
+    "title": "World of Warcraft: Forever",
+    "enabled": false,
+    "launchers": [
+      "battlenet:launcher-eu"
+    ]
   }
 ]

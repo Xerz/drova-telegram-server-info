@@ -18,6 +18,30 @@ pub(super) async fn observe(client: &mut Metadata, code: &str) -> Result<Observa
     decode(&client.get(&url, &[]).await?)
 }
 
+// The public-registry Forever identity is distinct from the original WoW
+// code. Keep the legacy allowlist/decoder contract unchanged.
+pub(super) async fn observe_forever(client: &mut Metadata) -> Result<Observation> {
+    let observation = decode(
+        &client
+            .get("http://us.patch.battle.net:1119/wowf/versions", &[])
+            .await?,
+    )?;
+    let version = &observation.version;
+    if version.len() > 40
+        || !(2..=6).contains(&version.split('.').count())
+        || !version
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        || !observation
+            .fingerprint
+            .split_once(':')
+            .is_some_and(|(_, hash)| hash.len() == 32)
+    {
+        return Err(INVALID);
+    }
+    Ok(observation)
+}
+
 fn decode(raw: &[u8]) -> Result<Observation> {
     let mut lines = std::str::from_utf8(raw)
         .map_err(|_| INVALID)?
@@ -115,6 +139,9 @@ mod tests {
     fn candidate_codes_and_non_retail_channels_remain_unadmitted() {
         for code in [
             "wow_anniversary",
+            "wowf",
+            "wow_classic_beta",
+            "wow_cn_beta",
             "auks",
             "nina",
             "lazr",

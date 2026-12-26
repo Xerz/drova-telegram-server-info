@@ -1,0 +1,22 @@
+{
+  "before": {
+    "requests": [
+      {
+        "path": "/us.patch.battle.net/wowf/versions",
+        "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|dddddddddddddddddddddddddddddddd|cccccccccccccccccccccccccccccccc|999|9.9.9|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\neu|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+      }
+    ],
+    "version": "1.2.3.42",
+    "fingerprint": "42:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "after": {
+    "requests": [
+      {
+        "path": "/us.patch.battle.net/wowf/versions",
+        "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|dddddddddddddddddddddddddddddddd|cccccccccccccccccccccccccccccccc|999|9.9.9|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\neu|eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee|cccccccccccccccccccccccccccccccc|43|1.2.3.43|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+      }
+    ],
+    "version": "1.2.3.43",
+    "fingerprint": "43:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  }
+}
