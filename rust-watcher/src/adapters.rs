@@ -233,6 +233,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wow_forever_staggered_region_rollout_emits_only_eu_transition() -> anyhow::Result<()> {
+        let catalog = crate::public_registry::synthetic_catalog();
+        let providers = catalog
+            .objects
+            .iter()
+            .map(|o| o.provider.clone())
+            .chain(["steam".into(), "public".into()])
+            .collect();
+        let target = catalog
+            .objects
+            .iter()
+            .find(|obj| obj.id == "public:battlenet-wow-forever")
+            .unwrap()
+            .clone();
+        assert!(crate::public_registry::polling_enabled(&target));
+        let path =
+            std::env::temp_dir().join(format!("wowf-rollout-{}.sqlite3", uuid::Uuid::new_v4()));
+        let mut store = crate::Store::open(&path, &providers)?;
+        let now = chrono::DateTime::from_timestamp(1_750_000_000, 0).unwrap();
+        store.replace_catalog(catalog, now)?;
+        let samples: Vec<Value> = serde_json::from_str(include_str!(
+            "../../specs/v2/fixtures/platforms/wowf-regional-rollout.json"
+        ))?;
+        for sample in samples {
+            let step = sample["step"].as_str().unwrap();
+            let observation = probe(
+                &target,
+                vec![(
+                    "/us.patch.battle.net/wowf/versions",
+                    sample["body"].as_str().unwrap().as_bytes().to_vec(),
+                )],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                observation.version,
+                sample["expected_version"].as_str().unwrap(),
+                "{step}"
+            );
+            assert_eq!(
+                observation.fingerprint,
+                sample["expected_fingerprint"].as_str().unwrap(),
+                "{step}"
+            );
+            store.observe(
+                &target.id,
+                &observation.fingerprint,
+                &observation.version,
+                now,
+            )?;
+            let crate::PageRead::Data(page) = store.events(None, 10)? else {
+                panic!("unexpected cursor");
+            };
+            assert_eq!(
+                page.events.len() as u64,
+                sample["expected_events"].as_u64().unwrap(),
+                "{step}"
+            );
+            if let Some(event) = page.events.first() {
+                assert_eq!(event.object.id, target.id, "{step}");
+                assert_eq!(event.branch, "eu", "{step}");
+                assert_eq!(
+                    event.previous_buildid,
+                    format!("42:{}", "a".repeat(32)),
+                    "{step}"
+                );
+                assert_eq!(
+                    event.object.buildid.as_deref(),
+                    Some(observation.fingerprint.as_str()),
+                    "{step}"
+                );
+            }
+            if step == "eu-catchup" {
+                drop(store);
+                store = crate::Store::open_prepared(&path, &providers)?;
+            }
+        }
+        drop(store);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn hoyo_uses_only_unique_main_branch_and_sophon_build_id() {
         let game = target("hoyo:genshin");
         let o = probe(
