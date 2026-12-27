@@ -1,0 +1,51 @@
+[
+  {
+    "step": "baseline",
+    "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\neu|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\nkr|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ntw|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ncn|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\n",
+    "expected_version": "1.2.3.42",
+    "expected_fingerprint": "42:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expected_events": 0
+  },
+  {
+    "step": "us-first",
+    "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\neu|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\nkr|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ntw|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ncn|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\n",
+    "expected_version": "1.2.3.42",
+    "expected_fingerprint": "42:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expected_events": 0
+  },
+  {
+    "step": "us-repeat",
+    "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\neu|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\nkr|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ntw|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ncn|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\n",
+    "expected_version": "1.2.3.42",
+    "expected_fingerprint": "42:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expected_events": 0
+  },
+  {
+    "step": "eu-catchup",
+    "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\neu|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\nkr|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ntw|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ncn|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\n",
+    "expected_version": "1.2.3.43",
+    "expected_fingerprint": "43:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expected_events": 1
+  },
+  {
+    "step": "after-restart-repeat",
+    "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\neu|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\nkr|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ntw|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\ncn|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\n",
+    "expected_version": "1.2.3.43",
+    "expected_fingerprint": "43:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expected_events": 1
+  },
+  {
+    "step": "kr-tw-catchup",
+    "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\neu|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\nkr|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\ntw|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\ncn|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|cccccccccccccccccccccccccccccccc|42|1.2.3.42|dddddddddddddddddddddddddddddddd\n",
+    "expected_version": "1.2.3.43",
+    "expected_fingerprint": "43:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expected_events": 1
+  },
+  {
+    "step": "cn-catchup",
+    "body": "Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|BuildId!DEC:4|VersionsName!STRING:0|ProductConfig!HEX:16\n## seqn = 1\nus|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\neu|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\nkr|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\ntw|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\ncn|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|cccccccccccccccccccccccccccccccc|43|1.2.3.43|dddddddddddddddddddddddddddddddd\n",
+    "expected_version": "1.2.3.43",
+    "expected_fingerprint": "43:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expected_events": 1
+  }
+]
