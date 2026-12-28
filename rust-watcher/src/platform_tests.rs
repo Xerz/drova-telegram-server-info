@@ -207,3 +207,98 @@ async fn nine_providers_match_python_and_repeat_without_events() -> Result<()> {
     std::fs::remove_file(path)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn endfield_published_game_launcher_and_resources_remain_separate() -> Result<()> {
+    // All values are synthetic. Changing a published resource row is not a
+    // change in the game package; preload metadata is not a published update.
+    let enabled = registry::parse_providers("endfield")?;
+    let path = env::temp_dir().join(format!("endfield-{}.db", uuid::Uuid::new_v4()));
+    let mut store = Store::open(&path, &enabled)?;
+    store.replace_catalog(
+        registry::catalog(registry::test_products(), &enabled),
+        Utc::now(),
+    )?;
+    let mut api = Api {
+        store: Arc::new(Mutex::new(store)),
+        bearer: "Bearer fixture".into(),
+    };
+    let data: Value = serde_json::from_str(fixture!("metadata.json"))?;
+    let replies = Arc::new(Mutex::new(data));
+    let state = replies.clone();
+    let base = serve_test(Router::new().fallback(move |uri: Uri| {
+        let data = state.lock().unwrap();
+        let body = match uri.path() {
+            "/launcher.gryphline.com/api/game/get_latest" => &data["endfield_game"],
+            "/launcher.gryphline.com/api/launcher/get_latest" => &data["endfield_launcher"],
+            "/launcher.gryphline.com/api/game/get_latest_resources" => &data["endfield_resources"],
+            _ => panic!("unexpected Endfield request"),
+        }
+        .to_string();
+        async move { body }
+    }))
+    .await;
+    let mut client = Metadata::for_test(&base);
+    let steps: Vec<Value> = serde_json::from_str(fixture!("endfield-separated-updates.json"))?;
+    let mut cursor = None;
+    for step in steps {
+        let name = step["step"].as_str().unwrap();
+        if name == "restart-repeat" {
+            drop(api);
+            api = Api {
+                store: Arc::new(Mutex::new(Store::open_prepared(&path, &enabled)?)),
+                bearer: "Bearer fixture".into(),
+            };
+            client = Metadata::for_test(&base);
+        }
+        {
+            let mut data = replies.lock().unwrap();
+            for edit in step["edits"].as_array().unwrap() {
+                *data.pointer_mut(edit[0].as_str().unwrap()).unwrap() = edit[1].clone();
+            }
+        }
+        assert!(
+            metadata_cycle(&api, "endfield", &mut client).await?,
+            "{name}"
+        );
+        let store = api.store.lock().unwrap();
+        let PageRead::Data(page) = store.events(cursor.as_deref(), 10)? else {
+            panic!("unexpected cursor");
+        };
+        let expected = &step["event"];
+        if expected.is_null() {
+            assert!(page.events.is_empty(), "{name}");
+        } else {
+            assert_eq!(page.events.len(), 1, "{name}");
+            let event = &page.events[0];
+            assert_eq!(event.object.id, expected["id"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                event.object.kind,
+                expected["kind"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                event.object.version.as_deref(),
+                expected["version"].as_str(),
+                "{name}"
+            );
+            assert_eq!(
+                event.previous_buildid,
+                expected["previous"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                event.object.buildid.as_deref(),
+                expected["fingerprint"].as_str(),
+                "{name}"
+            );
+            if event.object.kind != "game" {
+                assert_eq!(event.object.related_games, ["endfield:global"], "{name}");
+            }
+        }
+        cursor = Some(page.next_cursor);
+    }
+    drop(api);
+    std::fs::remove_file(path)?;
+    Ok(())
+}

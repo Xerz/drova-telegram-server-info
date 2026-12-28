@@ -1,0 +1,9 @@
+[
+  {"step":"baseline","edits":[],"event":null},
+  {"step":"preload-only","edits":[["/endfield_game/pre_patch/version","2.1.0"]],"event":null},
+  {"step":"launcher-only","edits":[["/endfield_launcher/version","1.6.1"],["/endfield_launcher/md5","eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]],"event":{"id":"endfield:launcher","kind":"launcher","version":"1.6.1","previous":"1.6.0:dddddddddddddddddddddddddddddddd","fingerprint":"1.6.1:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}},
+  {"step":"resources-only","edits":[["/endfield_resources/resources/0/version","B"]],"event":{"id":"endfield:resources","kind":"resources","version":"resources-A","previous":"463c1b77f6e093888a6ed36336efcb471523e4c40ca57cdcb9ae7846df6912eb","fingerprint":"c5c64de34ba6a450d9c697cf12952026792a61597d5d2bebc8649bcba812388c"}},
+  {"step":"game-repack","edits":[["/endfield_game/pkg/game_files_md5","ffffffffffffffffffffffffffffffff"]],"event":{"id":"endfield:global","kind":"game","version":"1.5.3","previous":"1.5.3:cccccccccccccccccccccccccccccccc","fingerprint":"1.5.3:ffffffffffffffffffffffffffffffff"}},
+  {"step":"restart-repeat","edits":[],"event":null},
+  {"step":"game-rollback","edits":[["/endfield_game/pkg/game_files_md5","cccccccccccccccccccccccccccccccc"]],"event":{"id":"endfield:global","kind":"game","version":"1.5.3","previous":"1.5.3:ffffffffffffffffffffffffffffffff","fingerprint":"1.5.3:cccccccccccccccccccccccccccccccc"}}
+]
