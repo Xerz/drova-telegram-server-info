@@ -266,3 +266,131 @@ fn product_mapping_is_process_local_and_restored_only_by_complete_catalog() -> R
     std::fs::remove_file(path)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn paginated_catalog_restores_tail_and_rejects_incomplete_refresh() -> Result<()> {
+    // All IDs and titles are synthetic. The shared Steam alias is near the start,
+    // a distinct Steam game is beyond the old default 1,000-row window.
+    let rows: Vec<_> = (0..1100)
+        .map(|n| json!({
+            "productId": format!("00000000-0000-4000-8000-{n:012x}"),
+            "title": format!("Synthetic {n}"),
+            "requiredAccount": "Steam",
+            "inShopUrl": format!("https://store.steampowered.com/app/{}/", if n == 1099 { 9999 } else { 730 })
+        }))
+        .collect();
+    let expected_tail = rows[1099]["productId"].as_str().unwrap().to_owned();
+    let route = move |uri: Uri| {
+        let rows = rows.clone();
+        async move {
+            let query: std::collections::BTreeMap<_, _> =
+                form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                    .into_owned()
+                    .collect();
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1000);
+            let offset = query
+                .get("offset")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if uri.path() == "/failure" && offset > 0 {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!([])));
+            }
+            if uri.path() == "/shift" && offset > 0 {
+                // A changing catalog has shifted by one; its boundary no longer matches.
+                return (
+                    StatusCode::OK,
+                    Json(json!(
+                        rows.iter().skip(offset + 1).take(limit).collect::<Vec<_>>()
+                    )),
+                );
+            }
+            let count = if uri.path() == "/exact" {
+                500
+            } else {
+                rows.len()
+            };
+            (
+                StatusCode::OK,
+                Json(json!(
+                    rows.iter()
+                        .take(count)
+                        .skip(offset)
+                        .take(limit)
+                        .collect::<Vec<_>>()
+                )),
+            )
+        }
+    };
+    let base = serve_test(
+        Router::new()
+            .route("/good", get(route.clone()))
+            .route("/failure", get(route.clone()))
+            .route("/shift", get(route.clone()))
+            .route("/exact", get(route)),
+    )
+    .await;
+    let enabled = registry::parse_providers("steam")?;
+    let path = env::temp_dir().join(format!("catalog-pages-{}.db", Uuid::new_v4()));
+    let store = Store::open(&path, &enabled)?;
+    let api = Api {
+        store: Arc::new(Mutex::new(store)),
+        bearer: "Bearer token".into(),
+    };
+    let client = Client::builder().no_proxy().build()?;
+    let url = |route: &str| Url::parse(&format!("{base}/{route}")).unwrap();
+    assert!(refresh_catalog(&api, &client, &url("good"), &enabled).await);
+    {
+        let mut store = api.store.lock().unwrap();
+        let data = json!(store.games()?);
+        assert_eq!(data["drova_product_map"].as_object().unwrap().len(), 1100);
+        assert_eq!(data["drova_product_map"][&expected_tail], "steam:9999");
+        store.observe("steam:9999", "100", "100", Utc::now())?;
+    }
+    for bad in ["failure", "shift"] {
+        assert!(!refresh_catalog(&api, &client, &url(bad), &enabled).await);
+        let store = api.store.lock().unwrap();
+        assert!(json!(store.games()?)["drova_product_map"].is_null());
+        let objects = store.provider_objects("steam")?;
+        assert_eq!(
+            objects
+                .iter()
+                .find(|o| o.id == "steam:9999")
+                .unwrap()
+                .buildid
+                .as_deref(),
+            Some("100")
+        );
+    }
+    assert!(refresh_catalog(&api, &client, &url("good"), &enabled).await);
+    api.store
+        .lock()
+        .unwrap()
+        .observe("steam:9999", "101", "101", Utc::now())?;
+    assert!(
+        matches!(api.store.lock().unwrap().events(None, 500)?, PageRead::Data(p) if p.events.len() == 1)
+    );
+    // A genuinely complete smaller catalog may remove objects. Exactly 500
+    // products requires a final one-row overlap page, not an empty first page.
+    assert!(refresh_catalog(&api, &client, &url("exact"), &enabled).await);
+    assert_eq!(
+        json!(api.store.lock().unwrap().games()?)["drova_product_map"]
+            .as_object()
+            .unwrap()
+            .len(),
+        500
+    );
+    assert!(
+        !api.store
+            .lock()
+            .unwrap()
+            .provider_objects("steam")?
+            .iter()
+            .any(|o| o.id == "steam:9999")
+    );
+    drop(api);
+    std::fs::remove_file(path)?;
+    Ok(())
+}

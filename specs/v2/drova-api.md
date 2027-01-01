@@ -40,7 +40,7 @@ week and month. Redacted income values are ignored.
 | --- | --- | --- | --- |
 | `GET` | `/accounting/myaccount` | Yes | Validates token and returns account. |
 | `POST` | `/token-verifier/renewProxyToken` | No | Body `{"proxy_token": token}`. Check the JSON result even on HTTP 200. |
-| `GET` | `/product-manager/product/listfull2` | No | Full public product catalog. |
+| `GET` | `/product-manager/product/listfull2` | No | Public product catalog; Rust reads `limit=500&offset=N` until a short page. |
 | `GET` | `/server-manager/servers` | Yes | Query `user_id`. |
 | `GET` | `/session-manager/sessions` | Yes | Query `merchant_id`, `server_id`, `limit` as needed. |
 | `GET` | `/server-manager/serverproduct/list4edit2/{server_id}` | Yes | Query `user_id`. |
@@ -141,3 +141,24 @@ Any write check implementation must fail closed if the target station is not pre
 
 Preserve optional `inShopUrl` and `requiredAccount` in CatalogProductResponse and its domain DTO.
 The watcher uses the existing unauthenticated public catalog endpoint. See `steam-updates.md`.
+
+### Public catalogue pagination (Rust)
+
+The parameter-free response is limited to 1,000 products in observed responses.
+Both Rust consumers must request explicit `limit=500` and `offset=0`, then,
+while the page is full, the next offset is the number of accumulated products
+minus one. The repeated boundary product must match (all fields used by that
+consumer); append only new rows. In a multi-page read IDs must be strictly
+ascending and unique. Reject unexpected oversized pages, absent or changed
+boundary records, malformed rows, repeated pages, a failed later request or
+more than 16,384 products. Bound the total read to 60 seconds. A short page
+(including only the repeated boundary product for an exact page boundary)
+terminates a complete read. No snapshot token is known: overlap checks detect
+many concurrent shifts, but cannot guarantee a transactional snapshot.
+
+Publish only the complete accumulated catalog. On a failed refresh the
+watcher retains active objects and their baselines, withholds the current
+product map as before, and retries on its normal schedule. Bot callers receive
+an error rather than a partial catalog; existing fallbacks and cached-title
+behavior remain unchanged. Single-page compatibility remains unchanged
+(including the bot's empty-result handling). No authenticated data is needed.

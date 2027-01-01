@@ -275,7 +275,7 @@ fn router(api: Api) -> Router {
         .with_state(api)
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Product {
     product_id: String,
@@ -283,11 +283,11 @@ struct Product {
     in_shop_url: Option<String>,
     required_account: Option<String>,
 }
-async fn read_catalog(
+async fn read_catalog_page(
     http: &Client,
     url: &Url,
-    enabled: &BTreeSet<String>,
-) -> Result<registry::Catalog> {
+    remaining_bytes: usize,
+) -> Result<(Vec<Product>, usize)> {
     let mut last_status = None;
     for attempt in 0..2 {
         match http
@@ -300,20 +300,19 @@ async fn read_catalog(
                 let mut raw = Vec::new();
                 while let Some(chunk) = response.chunk().await? {
                     ensure!(
-                        raw.len() + chunk.len() <= CATALOG_MAX_BYTES,
+                        raw.len() + chunk.len() <= remaining_bytes,
                         "catalog too large"
                     );
                     raw.extend_from_slice(&chunk);
                 }
                 let products: Vec<Product> = serde_json::from_slice(&raw)?;
-                ensure!(!products.is_empty(), "empty catalog");
                 ensure!(
                     products
                         .iter()
                         .all(|p| !p.product_id.trim().is_empty() && !p.title.trim().is_empty()),
                     "invalid catalog product"
                 );
-                return Ok(registry::catalog(products, enabled));
+                return Ok((products, raw.len()));
             }
             Ok(response)
                 if matches!(
@@ -332,6 +331,56 @@ async fn read_catalog(
         }
     }
     bail!("catalog unavailable ({last_status:?})")
+}
+
+async fn read_catalog(
+    http: &Client,
+    url: &Url,
+    enabled: &BTreeSet<String>,
+) -> Result<registry::Catalog> {
+    const PAGE: usize = 500;
+    const MAX_PRODUCTS: usize = 16_384;
+    // Fetch all pages before changing the store. A one-row overlap detects
+    // shifting boundaries and servers ignoring offset; it is not snapshot isolation.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut products: Vec<Product> = Vec::new();
+        let mut remaining = CATALOG_MAX_BYTES;
+        loop {
+            let offset = products.len().saturating_sub(1).to_string();
+            let mut page_url = url.clone();
+            page_url
+                .query_pairs_mut()
+                .append_pair("limit", "500")
+                .append_pair("offset", &offset);
+            let (page, bytes) = read_catalog_page(http, &page_url, remaining).await?;
+            remaining -= bytes;
+            ensure!(page.len() <= PAGE, "oversized catalog page");
+            let short = page.len() < PAGE;
+            if products.is_empty() && short {
+                ensure!(!page.is_empty(), "empty catalog");
+                return Ok(registry::catalog(page, enabled));
+            }
+            ensure!(
+                page.windows(2)
+                    .all(|pair| pair[0].product_id < pair[1].product_id),
+                "invalid catalog order"
+            );
+            let overlap = usize::from(!products.is_empty());
+            if overlap != 0 {
+                ensure!(products.last() == page.first(), "shifted catalog page");
+            }
+            ensure!(
+                products.len() + page.len().saturating_sub(overlap) <= MAX_PRODUCTS,
+                "catalog product limit exceeded"
+            );
+            products.extend(page.into_iter().skip(overlap));
+            if short {
+                return Ok(registry::catalog(products, enabled));
+            }
+        }
+    })
+    .await
+    .context("catalog deadline exceeded")?
 }
 async fn refresh_catalog(api: &Api, http: &Client, url: &Url, enabled: &BTreeSet<String>) -> bool {
     match read_catalog(http, url, enabled).await {

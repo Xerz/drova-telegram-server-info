@@ -638,20 +638,62 @@ impl App {
         Drova::new(&self.base, &self.http, token, self.telegram.effects.clone())
     }
     pub(crate) async fn products(client: &mut Drova<'_>) -> Result<Catalog> {
-        let products = client
-            .read("/product-manager/product/listfull2", &[], false)
-            .await?;
-        Ok(products
-            .as_array()
-            .context("invalid Drova catalog")?
-            .iter()
-            .filter_map(|p| {
-                Some((
-                    drova_telegram_rust::drova::product_id(p)?.to_owned(),
-                    p["title"].as_str().or(p["name"].as_str())?.to_owned(),
-                ))
-            })
-            .collect())
+        const PAGE: usize = 500;
+        const MAX_PRODUCTS: usize = 16_384;
+        fn entry(p: &Value) -> Option<(String, String)> {
+            Some((
+                drova_telegram_rust::drova::product_id(p)?.to_owned(),
+                p["title"].as_str().or(p["name"].as_str())?.to_owned(),
+            ))
+        }
+
+        // Public offset pagination. No credentials; the overlap catches a shifted
+        // or repeated page instead of returning a silently incomplete title map.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut rows: Vec<(String, String)> = Vec::new();
+            loop {
+                let offset = rows.len().saturating_sub(1).to_string();
+                let products = client
+                    .read(
+                        "/product-manager/product/listfull2",
+                        &[("limit", "500"), ("offset", &offset)],
+                        false,
+                    )
+                    .await?;
+                let page = products.as_array().context("invalid Drova catalog")?;
+                anyhow::ensure!(page.len() <= PAGE, "oversized Drova catalog page");
+                let short = page.len() < PAGE;
+                if rows.is_empty() && short {
+                    // Preserve existing handling of legacy small/empty responses.
+                    return Ok(page.iter().filter_map(entry).collect());
+                }
+                let entries: Vec<_> = page
+                    .iter()
+                    .map(|p| entry(p).context("invalid Drova catalog entry"))
+                    .collect::<Result<_>>()?;
+                anyhow::ensure!(
+                    entries
+                        .iter()
+                        .all(|(id, title)| !id.trim().is_empty() && !title.trim().is_empty())
+                        && entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                    "invalid Drova catalog order"
+                );
+                let overlap = usize::from(!rows.is_empty());
+                if overlap != 0 {
+                    anyhow::ensure!(rows.last() == entries.first(), "shifted Drova catalog page");
+                }
+                anyhow::ensure!(
+                    rows.len() + entries.len().saturating_sub(overlap) <= MAX_PRODUCTS,
+                    "Drova catalog product limit exceeded"
+                );
+                rows.extend(entries.into_iter().skip(overlap));
+                if short {
+                    return Ok(rows.into_iter().collect());
+                }
+            }
+        })
+        .await
+        .context("Drova catalog deadline exceeded")?
     }
 
     async fn handle(&mut self, chat: i64, cmd: &str, args: &str, page: usize) -> Result<Out> {
@@ -1712,5 +1754,110 @@ impl App {
         .into_iter()
         .filter_map(|(key, label)| (value[key].as_bool() == Some(false)).then_some(label))
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod catalog_pagination_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    #[tokio::test]
+    async fn catalog_pages_include_tail_and_reject_failed_or_shifted_page() -> Result<()> {
+        for mode in ["good", "failure", "shift", "exact"] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let addr = listener.local_addr()?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = stop.clone();
+            let server = std::thread::spawn(move || {
+                let total = if mode == "exact" { 500 } else { 1100 };
+                while !done.load(Ordering::Relaxed) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(e) => panic!("{e}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buf = [0; 1024];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let n = stream.read(&mut buf).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    assert!(!request.to_ascii_lowercase().contains("x-auth-token:"));
+                    let target = request.split_whitespace().nth(1).unwrap();
+                    let uri = Url::parse(&format!("http://localhost{target}")).unwrap();
+                    assert_eq!(uri.path(), "/product-manager/product/listfull2");
+                    let query: BTreeMap<_, _> = uri.query_pairs().into_owned().collect();
+                    let limit = query
+                        .get("limit")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1000);
+                    let offset = query
+                        .get("offset")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let (status, body) = if mode == "failure" && offset > 0 {
+                        ("503 Service Unavailable", "[]".to_owned())
+                    } else {
+                        let start = if mode == "shift" && offset > 0 {
+                            offset + 1
+                        } else {
+                            offset
+                        };
+                        let rows: Vec<_> = (start..total)
+                            .take(limit)
+                            .map(|n| {
+                                json!({
+                                    "productId": format!("00000000-0000-4000-8000-{n:012x}"),
+                                    "title": format!("Synthetic {n}")
+                                })
+                            })
+                            .collect();
+                        ("200 OK", serde_json::to_string(&rows).unwrap())
+                    };
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let base = Url::parse(&format!("http://{addr}"))?;
+            let http = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let mut client = Drova::new(&base, &http, "fixture-only", Default::default());
+            let result = App::products(&mut client).await;
+            stop.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            match mode {
+                "good" => {
+                    let catalog = result?;
+                    assert_eq!(catalog.len(), 1100);
+                    assert_eq!(
+                        catalog["00000000-0000-4000-8000-00000000044b"],
+                        "Synthetic 1099"
+                    );
+                }
+                "exact" => assert_eq!(result?.len(), 500),
+                _ => assert!(result.is_err(), "{mode} must not yield partial catalog"),
+            }
+        }
+        Ok(())
     }
 }
