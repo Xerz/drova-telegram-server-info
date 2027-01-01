@@ -33,7 +33,7 @@ def process_alive(pid):
 
 class Catalog(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        assert self.path == "/product-manager/product/listfull2"
+        assert self.path == "/product-manager/product/listfull2?limit=500&offset=0"
         products = [
             {"productId": "b", "title": "B", "requiredAccount": "Steam", "inShopUrl":
              "https://store.steampowered.com/app/730/"},
